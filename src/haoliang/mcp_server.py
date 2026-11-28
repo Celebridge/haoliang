@@ -114,7 +114,12 @@ def create_server(
         domain_mode: str = "soft",
         max_terms: int = 12,
     ) -> dict:
-        """Check the reader's term familiarity before answering this query."""
+        """Use for a requested term-familiarity lookup or before explaining
+        when depth depends on familiarity still unclear from the conversation.
+
+        Call once with the current question and any known domain. A role or
+        tech stack alone is inconclusive. Zero coverage.candidate_terms means no matches.
+        """
         return service.brief(
             query,
             domain=domain,
@@ -124,7 +129,7 @@ def create_server(
 
     @logged_tool("haoliang_domain_profile")
     def haoliang_domain_profile(domain: str, max_terms: int = 12) -> dict:
-        """Get domain-wide familiarity to set explanation depth."""
+        """Use for the reader's familiarity across a whole domain. For one question use haoliang_brief."""
         return service.domain_profile(domain, max_terms=max_terms)
 
     @logged_tool("haoliang_annotate")
@@ -136,9 +141,10 @@ def create_server(
         record_local_terms: bool | None = None,
         project: str | None = None,
     ) -> dict:
-        """Check a draft for undefined terms and internal jargon leaks.
+        """Inspect a draft for undefined terms and internal jargon.
 
-        Write mode enables both record_* flags by default.
+        For a read-only review, pass record_reviews=false and record_local_terms=false.
+        Both default to true in write mode.
         """
         return service.annotate(
             text,
@@ -165,7 +171,10 @@ def create_server(
         record_local_terms: bool | None = None,
         project: str | None = None,
     ) -> dict:
-        """Define missing terms in one draft pass. Writes are opt-in."""
+        """Add missing definitions directly to a draft in one call.
+
+        record_reviews and record_local_terms default to false.
+        """
         # revise is documented as a read tool. Writes stay opt-in so one
         # editor call cannot create pending reviews as a side effect.
         return service.revise(
@@ -191,9 +200,11 @@ def create_server(
         source: str = "",
         scope: str = "domain",
     ) -> dict:
-        """Log observed term evidence with scope="domain".
+        """When the user's own words this turn ask what a domain term means
+        (asked) or accurately use, explain, apply, or correct it (used, explained,
+        applied, corrected), record that evidence once with a short verbatim quote and source.
 
-        kind is asked, used, no_question, applied, explained, or corrected.
+        Skip bare mentions, silence, third-party text, sensitive content, and internal jargon.
         """
         return service.observe(
             term,
@@ -210,12 +221,14 @@ def create_server(
         domain: str,
         aliases: list[str] | None = None,
     ) -> dict:
-        """Propose a domain term card without evidence."""
+        """Add a candidate domain term when a proposal without evidence is requested.
+        To record user evidence, use haoliang_observe directly.
+        """
         return service.propose(term, domain, aliases=aliases)
 
     @logged_tool("haoliang_pending_list")
     def haoliang_pending_list() -> list[dict]:
-        """List pending reviews with card IDs."""
+        """List unresolved reviews with card IDs for haoliang_pending_resolve."""
         return service.pending_list()
 
     @logged_tool("haoliang_pending_resolve")
@@ -227,9 +240,9 @@ def create_server(
         note: str = "",
         confirmed_by: str = "",
     ) -> dict:
-        """Resolve a review or archive a card.
-
-        For known or unknown, require explicit user confirmation and confirmed_by="user".
+        """Use action "known" or "unknown" for an explicit user self-report about
+        this term. Pass confirmed_by="user". Select one review by domain or reason
+        if needed. Use action "archive" to retire the card.
         """
         return service.pending_resolve(
             term_id,
@@ -248,7 +261,10 @@ def create_server(
         definition: str = "",
         reason: str = "",
     ) -> dict:
-        """Add an internal glossary term with scope "project" or "model"."""
+        """Save project-specific or AI-coined jargon in the local glossary.
+
+        Use scope "project" or "model".
+        """
         return service.glossary_add(
             term,
             scope,
@@ -259,7 +275,7 @@ def create_server(
 
     @logged_tool("haoliang_glossary_list")
     def haoliang_glossary_list(project: str | None = None) -> list[dict]:
-        """List local glossary terms, optionally filtered by project."""
+        """List internal glossary entries, optionally for one project."""
         return service.glossary_list(project)
 
     record_activity("server_start")

@@ -63,7 +63,26 @@ enabled_tools = ["haoliang_brief", "haoliang_domain_profile"]
 
 > 先用 haoliang_brief 看我对本题术语的掌握程度，再解释为什么 GC 停顿要等线程到达 safepoint。
 
-`haoliang_domain_profile` 用于查看一个领域的整体画像。想让助手平时也先查画像，可以把上面的调用要求写入 Codex 的个人指令。
+### Codex 提示词模板
+
+全局使用时，把下面这段复制到 `~/.codex/AGENTS.md`。只在某个项目使用时，复制到该项目根目录的 `AGENTS.md`。它适用于上面的两个读取工具。
+
+```markdown
+## 濠梁读者画像
+
+- 我要求查本题的术语熟悉度，或相关术语的熟悉程度会影响解释深度且当前对话没有交代时，答复前用 `haoliang_brief` 查一次，传入当前问题和已知领域。职业或技术栈本身不足以判断我对具体术语的熟悉程度。查整个领域时用 `haoliang_domain_profile`。
+- 按命中结果调整解释。没有匹配项时，依据当前对话作答。未明确要求查画像时，普通改字、翻译或当前信息已足以确定解释深度的任务可以直接处理。
+```
+
+**可选的证据写入**
+
+在濠梁 MCP 的 `args` 末尾加入 `"--allow-write"`。如果配置了 `enabled_tools`，保留原有读取工具，并加入 `haoliang_observe`。需要管理候选卡和待确认项时，也在该列表中放行 `haoliang_propose`、`haoliang_pending_list` 和 `haoliang_pending_resolve`。重新连接 MCP 后，将下面几行追加到同一段指令。
+
+```markdown
+- 我只要求查画像或明确要求只读时，跳过写入。
+- `haoliang_observe` 可用时，如果我在本轮明确询问通用术语的含义，或用自己的话准确使用、解释、应用或纠正它，记录一次新证据。选择相应的 `kind`，带上最短原话 `quote` 和来源 `source`。能取得会话 ID 时用 `codex:<会话ID>`，否则用 `codex:conversation`。跳过单纯提词、他人引文、助手生成的内容、内部术语、敏感内容和重复证据。
+- 相关工具可用时，只有我明确要求创建无证据候选卡才用 `haoliang_propose`。只有我明确说自己懂或不懂某个术语时，才用 `haoliang_pending_resolve` 处理对应待确认项，并传 `confirmed_by="user"`。
+```
 
 ## 数据与模型调用
 
