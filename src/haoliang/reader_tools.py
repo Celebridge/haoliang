@@ -13,13 +13,13 @@ from pathlib import Path
 
 from .annotate import annotate, find_leaks, term_is_defined
 from .glossary import (
+    edit_local_terms,
     find_local_term_in_root,
     glossary_path,
     iter_local_terms,
-    load_local_terms,
+    load_project_terms,
     new_local_term,
     next_local_id,
-    save_local_terms,
     upsert_local_term,
 )
 from .jargon import JargonDecision, JargonJudge, LLMJargonJudge
@@ -27,7 +27,7 @@ from .pending import resolve_pending
 from .reader import domain_snapshot, reader_slice
 from .reader_config import ReaderConfig
 from .revisers import LLMReviser
-from .revision import Reviser, RevisionResult, revise
+from .revision import Reviser, RevisionResult, revise, revision_targets
 from .runtime import ReaderRuntime
 from .term_store import (
     edit_terms,
@@ -37,23 +37,11 @@ from .term_store import (
     upsert,
 )
 from .terms import (
+    OBSERVE_KINDS,
     familiarity,
     new_term,
-    record_evidence,
+    record_observation,
 )
-
-# `observe` is an observation API, not a user-confirmation API. Self-reports,
-# gold labels and quiz results must go through the human paths so an agent
-# cannot mint strong evidence for canon.
-OBSERVE_KINDS = {
-    "asked",
-    "used",
-    "no_question",
-    "applied",
-    "explained",
-    "corrected",
-}
-
 
 _CacheKey = tuple[str, str | None, str | None]
 
@@ -103,6 +91,11 @@ class ReaderService:
         if not self.allow_write:
             raise PermissionError("write tools are disabled; start with --allow-write")
 
+    @staticmethod
+    def _require_visible_card(card: dict) -> None:
+        if card.get("sensitivity") == "sensitive":
+            raise PermissionError("term card is unavailable through the reader service")
+
     def _invalidate(self) -> None:
         self.runtime.invalidate()
         self._judge_cache.clear()
@@ -140,6 +133,7 @@ class ReaderService:
         *,
         record_reviews: bool = False,
         record_local_terms: bool = False,
+        defer_unseen: bool = False,
     ) -> dict:
         return annotate(
             self.store,
@@ -147,6 +141,7 @@ class ReaderService:
             domain=domain,
             index=self.runtime.index,
             extractor=self.runtime.extractor,
+            concept_cards=self.runtime.concepts,
             judge=judge,
             record_reviews=record_reviews,
             record_local_terms=record_local_terms,
@@ -154,6 +149,7 @@ class ReaderService:
             glossary_root=self.glossary_root,
             config=self.runtime.config,
             replay_review_terms=judge.review_terms if isinstance(judge, _JudgeReplay) else frozenset(),
+            defer_unseen=defer_unseen,
         )
 
     def domain_profile(self, domain: str, *, max_terms: int = 12) -> dict:
@@ -193,6 +189,7 @@ class ReaderService:
             include_domain_fallback=False,
             config=self.runtime.config,
             index=self.runtime.index,
+            concept_cards=self.runtime.concepts,
         )
         fields = (
             "id",
@@ -202,6 +199,7 @@ class ReaderService:
             "action",
             "knowledge",
             "retention",
+            "evidence",
             "status",
             "concepts",
             "match",
@@ -242,7 +240,10 @@ class ReaderService:
         record_reviews: bool = False,
         record_local_terms: bool = False,
         project: str | None = None,
+        defer_unseen: bool = False,
     ) -> dict:
+        if defer_unseen and (judge or record_reviews or record_local_terms):
+            raise ValueError("defer_unseen requires judge, record_reviews and record_local_terms to be false")
         if record_reviews or record_local_terms:
             self._require_write()
         self._sync_cache_generation()
@@ -262,6 +263,7 @@ class ReaderService:
             judge_engine,
             record_reviews=record_reviews,
             record_local_terms=record_local_terms,
+            defer_unseen=defer_unseen,
         )
         metadata = result["judge"]
         if metadata["reviews_written"] or metadata["local_terms_written"]:
@@ -292,13 +294,20 @@ class ReaderService:
         record_reviews: bool = False,
         record_local_terms: bool = False,
         project: str | None = None,
+        selected_terms: list[str] | None = None,
     ) -> dict:
+        if selected_terms is not None and (judge or record_reviews or record_local_terms):
+            raise ValueError("selected_terms requires judge, record_reviews and record_local_terms to be false")
         if record_reviews or record_local_terms:
             self._require_write()
         if max_terms is not None and max_terms < 0:
             raise ValueError("max_terms must be >= 0")
         annotation = None
-        if not record_reviews and not record_local_terms:
+        if selected_terms is not None:
+            self._sync_cache_generation()
+            annotation = self._analyze(text, domain, project, None, defer_unseen=True)
+            annotation["undefined"] = revision_targets(annotation, selected_terms)
+        elif not record_reviews and not record_local_terms:
             self._sync_cache_generation()
             key = (text, domain, project)
             last_write = self._last_write_judge
@@ -351,6 +360,7 @@ class ReaderService:
             "undefined_before": annotation["undefined"],
             "undefined_after": after,
             "review": annotation.get("review", []),
+            "judge_error": annotation["judge"]["error"],
             # Report leaks from the edited text, not only from the draft.
             "leaks": find_leaks(result.text),
             "final": result.text,
@@ -376,6 +386,7 @@ class ReaderService:
         quote: str = "",
         source: str = "",
         scope: str = "domain",
+        context: str = "",
     ) -> dict:
         self._require_write()
         if scope != "domain":
@@ -385,6 +396,7 @@ class ReaderService:
                 f"observe does not accept {kind!r}; use pending_resolve for "
                 "user confirmation"
             )
+        term, domain = term.strip(), domain.strip()
         local = find_local_term_in_root(
             term,
             root=self.glossary_root,
@@ -394,10 +406,10 @@ class ReaderService:
         self.runtime.refresh()
         with edit_terms(self.store) as terms:
             card = find_by_name_exact(terms, term, domain)
-            if card is not None and (
-                card.get("status") == "archived" or card.get("merged_into")
-            ):
-                raise ValueError(f"{term} is archived; restore it first")
+            if card is not None:
+                self._require_visible_card(card)
+                if card.get("status") == "archived" or card.get("merged_into"):
+                    raise ValueError(f"{term} is archived; restore it first")
             if card is None:
                 card = new_term(
                     next_id(terms),
@@ -406,15 +418,16 @@ class ReaderService:
                     config=self.runtime.config,
                 )
                 upsert(terms, card)
-            record_evidence(
+            added = record_observation(
                 card,
                 kind,
                 quote=quote,
                 source=source,
+                context=context,
                 config=self.runtime.config,
             )
         self._invalidate()
-        return self._term_summary(card)
+        return {**self._term_summary(card), "evidence_written": int(added)}
 
     def propose(
         self,
@@ -424,6 +437,7 @@ class ReaderService:
         aliases: list[str] | None = None,
     ) -> dict:
         self._require_write()
+        term, domain = term.strip(), domain.strip()
         local = find_local_term_in_root(term, root=self.glossary_root)
         if local is not None:
             raise ValueError(
@@ -434,6 +448,7 @@ class ReaderService:
         with edit_terms(self.store) as terms:
             existing = find_by_name_exact(terms, term, domain)
             if existing is not None:
+                self._require_visible_card(existing)
                 if existing.get("status") == "archived" or existing.get("merged_into"):
                     raise ValueError(f"{term} is archived; restore it first")
                 return self._term_summary(existing)
@@ -461,6 +476,7 @@ class ReaderService:
             for card in self.runtime.terms
             if card.get("pending_reviews")
             and card.get("status") != "archived"
+            and not card.get("merged_into")
             and card.get("sensitivity") != "sensitive"
         ]
 
@@ -487,6 +503,9 @@ class ReaderService:
             card = find_by_id(terms, term_id)
             if card is None:
                 raise ValueError(f"term not found: {term_id}")
+            self._require_visible_card(card)
+            if card.get("merged_into"):
+                raise ValueError("resolve pending reviews on the surviving card")
             resolve_pending(
                 card,
                 action,
@@ -511,23 +530,22 @@ class ReaderService:
     ) -> dict:
         self._require_write()
         path = glossary_path(project, self.glossary_root)
-        items = load_local_terms(path)
-        card = new_local_term(
-            next_local_id(items),
-            term,
-            scope,
-            project,
-            definition=definition,
-            reason=reason,
-            source="mcp",
-        )
-        saved = upsert_local_term(items, card)
-        save_local_terms(path, items)
+        with edit_local_terms(path) as items:
+            card = new_local_term(
+                next_local_id(items),
+                term,
+                scope,
+                project,
+                definition=definition,
+                reason=reason,
+                source="mcp",
+            )
+            saved = upsert_local_term(items, card, allow_sensitive=False)
         return saved
 
     def glossary_list(self, project: str | None = None) -> list[dict]:
         if project:
-            items = load_local_terms(glossary_path(project, self.glossary_root))
+            items = load_project_terms(project, self.glossary_root)
         else:
             items = iter_local_terms(self.glossary_root)
         return [

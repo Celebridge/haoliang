@@ -10,15 +10,15 @@
 
 from __future__ import annotations
 
-import json
-import os
 import re
-import tempfile
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+
+from .jsonl_store import lock_jsonl, read_jsonl, replace_jsonl
+from .terms import validate_term
 
 TOKEN_RE = re.compile(r"[a-z0-9_+#.-]+|[\u4e00-\u9fff]+", re.IGNORECASE)
 
@@ -104,6 +104,7 @@ class TermIndex:
         for card in self.lookup_terms:
             self._index_names(card, self.by_name)
         self._names_by_id: dict[str, dict[str, str]] = defaultdict(dict)
+        self._member_ids_by_id: dict[str, set[str]] = defaultdict(set)
         for card in self.lookup_terms:
             target = self._resolve(card)
             if target is None or target.get("status") == "archived":
@@ -112,6 +113,7 @@ class TermIndex:
             # one. Do not expose the source name in the visible card's slice.
             if card.get("sensitivity") == "sensitive" and target.get("sensitivity") != "sensitive":
                 continue
+            self._member_ids_by_id[target["id"]].add(card["id"])
             names = self._names_by_id[target["id"]]
             for name in term_names(card):
                 names.setdefault(name.casefold(), name)
@@ -157,6 +159,10 @@ class TermIndex:
     def names_for_card(self, card: dict) -> Iterable[str]:
         """Names resolving to a live card, including names inherited by merge."""
         return self._names_by_id.get(card["id"], {}).values()
+
+    def member_ids_for_card(self, term_id: str) -> Iterable[str]:
+        """IDs that can reference this card in a concept, including merged sources."""
+        return self._member_ids_by_id.get(term_id) or (term_id,)
 
     def find(
         self, term: str, domain: str | None = None, *, include_sensitive: bool = True
@@ -222,14 +228,7 @@ class TermIndex:
 
 
 def load_terms(store: str | Path) -> list[dict]:
-    path = terms_path(store)
-    if not path.exists():
-        return []
-    terms = [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    terms = read_jsonl(terms_path(store))
     # Restore the visibility of older merges in memory. A later write carries
     # the inherited marker forward, including through a chain of merges.
     by_id = {card["id"]: card for card in terms}
@@ -244,30 +243,22 @@ def load_terms(store: str | Path) -> list[dict]:
 
 
 @contextmanager
-def _term_write_lock(path: Path) -> Iterator[None]:
-    # Lock a stable sidecar: replacing terms.jsonl changes its inode.
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_name(path.name + ".lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield  # Closing the descriptor releases the lock, including on failure.
-
-
-@contextmanager
 def edit_terms(store: str | Path) -> Iterator[list[dict]]:
     """Read, mutate and commit one fresh ledger snapshot under a writer lock."""
-    with _term_write_lock(terms_path(store)):
+    with lock_jsonl(terms_path(store)):
         original = load_terms(store)
         terms = deepcopy(original)
         yield terms
         if terms != original:
+            old_by_id = {card["id"]: card for card in original}
+            for card in terms:
+                if card == old_by_id.get(card.get("id")):
+                    continue
+                errors = validate_term(card)
+                if errors:
+                    raise ValueError(
+                        f"invalid term {card.get('id')}: " + "; ".join(errors)
+                    )
             save_terms(store, terms)
 
 
@@ -278,30 +269,12 @@ def save_terms(
     validate: bool = True,
 ) -> None:
     """Atomically replace a complete snapshot. Use edit_terms for live updates."""
-    path = terms_path(store)
-    path.parent.mkdir(parents=True, exist_ok=True)
     if validate:
         errors = store_integrity_errors(terms)
         if errors:
             raise ValueError("invalid term store: " + "; ".join(errors[:10]))
     ordered = sorted(terms, key=lambda term: str(term.get("id", "")))
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=path.name + ".",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        tmp = Path(handle.name)
-        try:
-            for term in ordered:
-                handle.write(json.dumps(term, ensure_ascii=False) + "\n")
-        except Exception:
-            handle.close()
-            tmp.unlink(missing_ok=True)
-            raise
-    os.replace(tmp, path)
+    replace_jsonl(terms_path(store), ordered)
 
 
 def store_integrity_errors(terms: list[dict]) -> list[str]:

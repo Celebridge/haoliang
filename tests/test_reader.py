@@ -130,15 +130,56 @@ def test_slice_no_match_returns_empty(tmp_path):
 
 def test_cli_slice_json(tmp_path, capsys):
     store = tmp_path / "reader"
-    _seed(store)
-    capsys.readouterr()
+    card = new_term("t_0001", "safepoint", "jvm")
+    record_evidence(card, "explained", quote="Synthetic explanation.", source="fixture:reader")
+    save_terms(store, [card])
 
     code = main(["slice", "safepoint", "--store", str(store), "--json"])
 
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
-    terms = payload["known"] + payload["uncertain"] + payload["unknown"]
-    assert any(item["term"] == "safepoint" for item in terms)
+    [item] = payload["known"] + payload["uncertain"] + payload["unknown"]
+    assert item["term"] == "safepoint"
+    assert item["evidence"] == card["evidence"]
+
+
+def test_slice_returns_all_evidence_only_for_query_matches(tmp_path):
+    card = new_term("t_0001", "safepoint", "jvm")
+    for quote, day in [("old", 1), ("second", 2), ("newest", 3), ("newest", 4), (" ", 5)]:
+        record_evidence(
+            card, "used", quote=quote, source="fixture:reader", time=f"2026-11-0{day}",
+        )
+    card["evidence"].append({"kind": "labeled_known", "weight": 0.8, "time": "2026-11-06"})
+    hidden = new_term("t_0002", "safepoint secret", "jvm", sensitivity="sensitive")
+    record_evidence(hidden, "explained", quote="hidden", source="fixture:reader")
+    save_terms(tmp_path, [card, hidden])
+    before = (tmp_path / "terms.jsonl").read_bytes()
+
+    slice_ = reader_slice(tmp_path, "safepoint", domain="jvm")
+    assert [item["term"] for item in slice_["ranked"]] == ["safepoint"]
+    assert slice_["ranked"][0]["evidence"] == card["evidence"]
+    fallback = reader_slice(tmp_path, "unrelated", domain="jvm")["ranked"]
+    assert [(item["match"], item["evidence"]) for item in fallback] == [("domain", [])]
+    assert reader_slice(tmp_path, "safepoint", max_terms=0)["ranked"] == []
+    assert (tmp_path / "terms.jsonl").read_bytes() == before
+
+
+def test_slice_keeps_evidence_in_ledger_order_with_or_without_task_context(tmp_path):
+    card = new_term("t_0001", "链式调用", "图像生成", aliases=["连续改图"])
+    observations = [
+        ("每个版本都从同一张底图开始。", "", "2026-11-01"),
+        ("要分开做。", "同一张底图生成多个独立版本。", "2026-11-02"),
+        ("链式调用是这次接口设计的讨论主题。", "", "2026-11-03"),
+        ("这里也能连续改图。", "继续精修第二版的人物表情。", "2026-11-04"),
+    ]
+    for quote, context, time in observations:
+        record_evidence(
+            card, "used", quote=quote, source="fixture:rank", context=context, time=time,
+        )
+    save_terms(tmp_path, [card])
+    for query in ("链式调用", "连续改图时，同一张底图怎么做多个独立版本？"):
+        [item] = reader_slice(tmp_path, query)["ranked"]
+        assert item["evidence"] == card["evidence"]
 
 
 def test_reader_slice_supports_custom_levels(tmp_path):

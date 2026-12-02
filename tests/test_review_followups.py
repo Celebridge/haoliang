@@ -85,9 +85,20 @@ def test_merge_keeps_pending_details_sensitive(tmp_path, older_merge):
     source = new_term("t_0001", "旧名称", "db", sensitivity="sensitive")
     target = new_term("t_0002", "目标词", "db")
     add_pending_review(source, source="test", domain="db", reason="待确认的敏感说明")
+    record_evidence(
+        source, "explained", quote="可见性测试引文", source="fixture:merge", time=NOW.isoformat(),
+        context="可见性测试场景",
+    )
+    record_evidence(
+        target, "explained", quote="可见性测试引文", source="fixture:merge", time=NOW.isoformat(),
+    )
     cards = [source, target]
     merge_terms(cards, "t_0001", "t_0002")
     assert target["sensitivity"] == "sensitive"
+    assert target["evidence"] == [{
+        "kind": "explained", "quote": "可见性测试引文", "source": "fixture:merge",
+        "time": NOW.isoformat(), "weight": 0.8, "context": "可见性测试场景",
+    }]
     if older_merge:
         target["sensitivity"] = "private"
     save_terms(tmp_path, cards)

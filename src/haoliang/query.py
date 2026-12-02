@@ -19,8 +19,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .embed import cosine, load_embeddings, make_embedder
+from .embed import cosine, embedder_from_meta, embedding_input_digest, load_embeddings
 from .graph import load_edges, personalized_pagerank, shortest_path
+from .jsonl_store import read_jsonl
 
 
 def load_cards(store_dir: str | Path) -> list[dict]:
@@ -28,50 +29,29 @@ def load_cards(store_dir: str | Path) -> list[dict]:
     path = Path(store_dir) / "cards.jsonl"
     if not path.exists():
         raise FileNotFoundError(f"{path} not found; run `haoliang build` first")
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line
+    return read_jsonl(path)
+
+
+def _visible_graph(store_dir: str | Path, include_sensitive: bool, include_skipped: bool):
+    """Select the same card rows, vector rows and graph endpoints for every retrieval mode."""
+    cards = load_cards(store_dir)
+    embeddings, meta = load_embeddings(store_dir)
+    ids = [card["id"] for card in cards]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate IDs in cards.jsonl")
+    if len(cards) != len(embeddings) or meta.get("ids", ids) != ids:
+        raise ValueError("cards and embedding rows disagree; rebuild the store")
+    if "input_digest" in meta and embedding_input_digest(cards) != meta["input_digest"]:
+        raise ValueError("card text and embeddings disagree; rebuild the store")
+    rows = [
+        i for i, card in enumerate(cards)
+        if (include_sensitive or card.get("sensitivity") != "sensitive")
+        and (include_skipped or card.get("status") != "skipped")
     ]
-
-
-_EMBEDDER_CACHE: dict[tuple, object] = {}
-
-
-def _embedder_from_meta(meta: dict):
-    """用 build 时记录的 provider/model 重建 embedder。
-
-    query 必须和卡片用同一个 embedding 模型，否则向量不在同一个空间。
-    base_url / dimensions / api_key_env 也要从 meta 里恢复；key 本身不落盘。
-
-    同一个进程里缓存 embedder：BGE 模型只加载一次，OpenAI client 和
-    单条 query 缓存也能复用。
-    """
-    provider = meta.get("provider", "hash")
-    model = meta.get("model")
-    dim = int(meta.get("dim", 256))
-    key = (
-        provider,
-        model,
-        dim,
-        meta.get("base_url"),
-        meta.get("api_key_env", "OPENAI_API_KEY"),
-        meta.get("dimensions"),
-        int(meta.get("batch_size", 10)),
-        float(meta.get("request_interval", 0.0)),
-    )
-    if key not in _EMBEDDER_CACHE:
-        _EMBEDDER_CACHE[key] = make_embedder(
-            provider,
-            model=model,
-            dim=dim,
-            base_url=meta.get("base_url"),
-            api_key_env=meta.get("api_key_env", "OPENAI_API_KEY"),
-            dimensions=meta.get("dimensions"),
-            batch_size=int(meta.get("batch_size", 10)),
-            request_interval=float(meta.get("request_interval", 0.0)),
-        )
-    return _EMBEDDER_CACHE[key]
+    visible = {ids[i] for i in rows}
+    edges = [edge for edge in load_edges(store_dir)
+             if edge["src"] in visible and edge["dst"] in visible]
+    return [cards[i] for i in rows], embeddings[rows], meta, edges
 
 
 def query_store(
@@ -121,48 +101,21 @@ def query_store(
         use_graph = False
     elif mode == "graph":
         use_graph = True
-    store_dir = Path(store_dir)
-    cards = load_cards(store_dir)
-    embeddings, meta = load_embeddings(store_dir)
-    edges = load_edges(store_dir)
-
-    if len(cards) != len(embeddings):
-        raise ValueError(
-            "cards.jsonl and embeddings.npy disagree on length; rebuild the store"
-        )
-
-    ids = [c["id"] for c in cards]
-
-    # 1) 计算允许参与检索的卡片下标。
-    # 默认排除 skipped 和 sensitive；它们是「存在但默认不召回」。
-    allowed: list[int] = []
-    for i, card in enumerate(cards):
-        if not include_skipped and card.get("status") == "skipped":
-            continue
-        if not include_sensitive and card.get("sensitivity") == "sensitive":
-            continue
-        allowed.append(i)
-
-    if not allowed:
-        return {"query": query, "cards": [], "seeds": [], "note": "no allowed cards"}
+    if top_k < 0:
+        raise ValueError("top_k must be non-negative")
+    cards, embeddings, meta, edges = _visible_graph(store_dir, include_sensitive, include_skipped)
+    ids = [card["id"] for card in cards]
+    if not cards or top_k == 0:
+        return {"query": query, "cards": [], "seeds": [], "note": "no allowed cards" if not cards else ""}
 
     # 2) 用同一个 embedder 编码 query，算余弦相似度。
-    embedder = _embedder_from_meta(meta)
+    embedder = embedder_from_meta(meta)
     qvec = embedder.embed([query])[0]
     sims = cosine(qvec, embeddings)
 
-    # 把不允许的卡片设成 -1，这样它们不会被选成种子。
-    # np.full_like 创建和 sims 同形状的数组，先全部填 -1。
-    masked = np.full_like(sims, -1.0)
-    masked[allowed] = sims[allowed]
-
-    # 3) 选种子：至少 5 个，最多 top_k 个。
-    seed_n = min(max(top_k, 5), len(allowed))
-    seed_idx = np.argsort(masked)[::-1][:seed_n]
-    seeds = {
-        ids[int(i)]: float(max(masked[int(i)], 0.0))
-        for i in seed_idx
-    }
+    seed_n = min(max(top_k, 5), len(cards))
+    seed_idx = np.argsort(sims)[::-1][:seed_n]
+    seeds = {ids[i]: float(sims[i]) for i in seed_idx}
     # 相似度为 0 的种子没有意义，去掉
     seeds = {k: v for k, v in seeds.items() if v > 0}
 
@@ -170,7 +123,7 @@ def query_store(
     # 这通常发生在 query 和所有卡片都完全没有语义重叠时（比如 hash embedder）。
     if not seeds:
         ranked = sorted(
-            (cards[i] for i in allowed),
+            cards,
             key=lambda c: (c.get("importance", 0), c.get("updated_at") or ""),
             reverse=True,
         )[:top_k]
@@ -195,8 +148,7 @@ def query_store(
     ) or 1
 
     ranked: list[tuple[float, int]] = []
-    for i in allowed:
-        card = cards[i]
+    for i, card in enumerate(cards):
         semantic = float(max(sims[i], 0.0))
         graph_score = float(ppr[i] / ppr_max)
         imp = float(card.get("importance", 0)) / importance_max
@@ -282,40 +234,29 @@ def query_deep(
 
     `semantic` 边默认不参与游走：它和向量种子是同一个信号。
     """
-    store_dir = Path(store_dir)
-    cards = load_cards(store_dir)
-    embeddings, meta = load_embeddings(store_dir)
-    edges = load_edges(store_dir)
-    ids = [c["id"] for c in cards]
+    if min(top_k, max_hops) < 0:
+        raise ValueError("top_k and max_hops must be non-negative")
+    cards, embeddings, meta, edges = _visible_graph(store_dir, include_sensitive, include_skipped)
+    ids = [card["id"] for card in cards]
     idx = {cid: i for i, cid in enumerate(ids)}
-
-    allowed: list[int] = []
-    for i, card in enumerate(cards):
-        if not include_skipped and card.get("status") == "skipped":
-            continue
-        if not include_sensitive and card.get("sensitivity") == "sensitive":
-            continue
-        allowed.append(i)
-    if not allowed:
+    if not cards or top_k == 0:
         return {
             "query": query,
             "mode": "deep",
             "cards": [],
             "seeds": [],
-            "note": "no allowed cards",
+            "note": "no allowed cards" if not cards else "",
         }
 
-    embedder = _embedder_from_meta(meta)
+    embedder = embedder_from_meta(meta)
     qvec = embedder.embed([query])[0]
     sims = cosine(qvec, embeddings)
-    masked = np.full_like(sims, -1.0)
-    masked[allowed] = sims[allowed]
 
     adj = _logical_adjacency(edges, ids, min_weight=min_edge_weight)
 
     # 入口卡：在向量 top seed_pool 里挑“有非语义边可走”的卡；
     # link 卡是人工设计的入口，给一点加成。
-    pool = np.argsort(masked)[::-1][: max(1, min(seed_pool, len(allowed)))]
+    pool = np.argsort(sims)[::-1][: max(1, seed_pool)]
     anchor: str | None = None
     anchor_score = float("-inf")
     for i in pool:
@@ -325,7 +266,7 @@ def query_deep(
             continue
         card = cards[idx[cid]]
         bonus = 0.15 if "layer:link" in card.get("tags", []) else 0.0
-        score = float(masked[int(i)]) + bonus + 0.01 * min(degree, 10)
+        score = float(sims[int(i)]) + bonus + 0.01 * min(degree, 10)
         if score > anchor_score:
             anchor, anchor_score = cid, score
 
@@ -386,8 +327,9 @@ def query_deep(
             ),
         )
 
-    for nbr, kind, weight, why in adj.get(anchor, []):
-        push(nbr, weight, 1, anchor, kind, weight, why)
+    if max_hops > 0:
+        for nbr, kind, weight, why in adj.get(anchor, []):
+            push(nbr, weight, 1, anchor, kind, weight, why)
 
     while len(chosen) < max(1, top_k) and frontier:
         _, _, node, info = heapq.heappop(frontier)
@@ -448,9 +390,9 @@ def query_deep(
         "anchor": anchor,
         "seeds": sorted(
             [
-                (ids[int(i)], float(masked[int(i)]))
+                (ids[int(i)], float(sims[int(i)]))
                 for i in pool
-                if masked[int(i)] > 0
+                if sims[int(i)] > 0
             ],
             key=lambda kv: kv[1],
             reverse=True,

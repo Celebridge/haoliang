@@ -3,14 +3,51 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from haoliang.annotate import annotate, merge_candidates
+import pytest
+
+from haoliang.annotate import annotate, ledger_candidates, merge_candidates, term_is_defined
 from haoliang.cli import main
 from haoliang.extractors import TermCandidate
+from haoliang.jargon import JargonDecision
 from haoliang.reader_config import load_config
-from haoliang.term_store import save_terms
-from haoliang.terms import new_term, record_evidence
+from haoliang.term_store import load_terms, save_terms
+from haoliang.terms import add_pending_review, new_term, record_evidence
+
+
+def test_ledger_candidates_keep_source_offsets_and_require_ascii_boundaries():
+    text = "Straße 上的 GC 不等于 aGCb。"
+    candidates = ledger_candidates(text, [new_term("t_0001", "GC", "jvm")])
+
+    assert [(item.text, item.start, item.end) for item in candidates] == [
+        ("GC", text.index("GC"), text.index("GC") + 2)
+    ]
+
+
+def test_ascii_prose_punctuation_does_not_hide_earlier_use():
+    assert term_is_defined("GC: garbage collection.", "GC")
+    assert not term_is_defined("There is GC. GC: garbage collection.", "GC")
+    assert term_is_defined("There is JVM.GC. GC: garbage collection.", "GC")
+
+
+def test_annotation_persistence_error_is_not_reported_as_provider_fallback(tmp_path, monkeypatch):
+    class ReviewJudge:
+        def judge(self, text, candidates, **kwargs):
+            return [
+                JargonDecision(term=item["term"], action="review", confidence=0.9)
+                for item in candidates
+            ]
+
+    @contextmanager
+    def unavailable_ledger(store):
+        yield []
+        raise OSError("could not persist pending review")
+
+    monkeypatch.setattr("haoliang.annotate.edit_terms", unavailable_ledger)
+    with pytest.raises(OSError, match="persist pending review"):
+        annotate(tmp_path, "C1 会影响停顿。", judge=ReviewJudge(), record_reviews=True)
 
 
 def _seed(store) -> tuple[object, datetime]:
@@ -87,6 +124,91 @@ def test_annotate_marks_known_unknown_and_not_in_ledger(tmp_path):
     assert "GC" in result["undefined"]
     assert "otel-collector" in result["undefined"]
     assert "safepoint" not in result["undefined"]
+    assert result["undecided"] == []
+
+
+def test_defer_unseen_returns_sentence_without_adding_review_or_definitions(tmp_path):
+    store = tmp_path / "reader"
+    glossary_root = tmp_path / "glossary"
+    config, now = _seed(store)
+    terms = load_terms(store)
+    gc = next(card for card in terms if card["term"] == "GC")
+    record_evidence(gc, "asked", time=now.isoformat(), config=config)
+    save_terms(store, terms)
+    ledger = store / "terms.jsonl"
+    before = ledger.read_bytes()
+    draft = "GC 会停顿。C1 会运行。C1：客户端编译器。HMR：热模块替换。`REQUIRES_NEW`。"
+
+    result = annotate(
+        store,
+        draft,
+        now=now,
+        config=config,
+        defer_unseen=True,
+        record_reviews=True,
+        record_local_terms=True,
+        glossary_root=glossary_root,
+    )
+
+    by_term = {item["text"]: item for item in result["candidates"]}
+    deferred = {item["term"]: item for item in result["undecided"]}
+    assert deferred["C1"] == {
+        "term": "C1", "sentence": "C1 会运行。", "defined_later": True,
+    }
+    assert by_term["C1"]["status"] == "not_in_ledger"
+    assert by_term["C1"]["action"] == "undecided"
+    assert by_term["C1"]["needs_explanation"] is False
+    assert "HMR" not in deferred
+    assert "REQUIRES_NEW" not in deferred
+    assert result["undefined"] == ["GC"]
+    assert result["advice"].startswith("先定义：GC；")
+    assert result["review"] == result["local_terms"] == []
+    assert ledger.read_bytes() == before
+    assert not glossary_root.exists()
+
+
+def test_defer_unseen_keeps_empty_proposal_and_pending_card_as_undecided(tmp_path):
+    proposal = new_term("t_0001", "C1", "jvm")
+    pending = new_term("t_0002", "C2", "jvm")
+    add_pending_review(pending, source="fixture", domain="jvm", reason="未确定")
+    save_terms(tmp_path, [proposal, pending])
+    ledger = tmp_path / "terms.jsonl"
+    before = ledger.read_bytes()
+    draft = "C1 和 C2 来自同一套系统。"
+
+    deferred = annotate(tmp_path, draft, defer_unseen=True, record_reviews=True)
+    legacy = annotate(tmp_path, draft, record_reviews=True)
+
+    assert {item["term"] for item in deferred["undecided"]} >= {"C1", "C2"}
+    assert set(deferred["undefined"]).isdisjoint({"C1", "C2"})
+    for item in deferred["candidates"]:
+        if item["text"] in {"C1", "C2"}:
+            assert item["term_id"] == {"C1": "t_0001", "C2": "t_0002"}[item["text"]]
+            assert item["status"] == "unknown"
+            assert item["action"] == "undecided"
+    assert deferred["review"] == []
+    assert legacy["undecided"] == []
+    assert set(legacy["undefined"]) >= {"C1", "C2"}
+    assert ledger.read_bytes() == before
+
+
+def test_defer_unseen_keeps_explicit_judge_and_its_writeback(tmp_path):
+    class ReviewJudge:
+        def judge(self, text, candidates, **kwargs):
+            assert "C1" in {item["term"] for item in candidates}
+            return [JargonDecision(term="C1", action="review", reason="语境不足")]
+
+    pending = new_term("t_0001", "C2", "jvm")
+    add_pending_review(pending, source="fixture", domain="jvm", reason="未确定")
+    save_terms(tmp_path, [pending])
+    result = annotate(
+        tmp_path, "C1 和 C2 会运行。", judge=ReviewJudge(), defer_unseen=True, record_reviews=True,
+    )
+
+    assert result["undecided"] == []
+    assert "C2" in result["undefined"]
+    assert [item["term"] for item in result["review"]] == ["C1"]
+    assert result["judge"]["review_terms_written"] == ["C1"]
 
 
 def test_annotate_merges_connector_tokens(tmp_path):

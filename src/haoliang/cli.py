@@ -1,5 +1,7 @@
 """Haoliang 命令行入口。
 
+读者账本、审稿与改稿从这里进入。旧图谱命令由 legacy_cli 注册。
+
 命令结构：
     haoliang build   构建卡片 + 向量 + 图 + SQLite
     haoliang query   检索卡片
@@ -24,39 +26,32 @@ import sys
 from pathlib import Path
 
 from .annotate import annotate
-from .cards import build_cards
 from .concepts import (
     concepts_path,
+    edit_concepts,
     load_concepts,
     new_concept,
-    save_concepts,
-    validate_concept,
     walk_concept,
 )
-from .embed import embed_cards, make_embedder
 from .extractors import make_extractor
 from .glossary import (
+    edit_local_terms,
     find_local_by_id,
     find_local_term_in_root,
     glossary_path,
     iter_local_terms,
-    load_local_terms,
+    load_project_terms,
     new_local_term,
     next_local_id,
-    save_local_terms,
     upsert_local_term,
 )
-from .graph import build_edges, write_edges
-from .index import build_index, search_fts
 from .jargon import LLMJargonJudge
+from .legacy_cli import register_legacy_commands
 from .pending import resolve_pending
-from .persona import compile_persona
-from .query import query_store, stats
 from .reader import reader_slice
 from .reader_config import ReaderConfig, load_config
 from .revisers import LLMReviser
-from .revision import RevisionResult, revise
-from .summarize import summarize_store
+from .revision import RevisionResult, revise, revision_targets
 from .term_store import (
     TermIndex,
     edit_terms,
@@ -74,145 +69,10 @@ from .terms import (
     familiarity,
     merge_terms,
     new_term,
-    record_evidence,
+    record_observation,
     restore_term,
     validate_term,
 )
-
-
-def _cmd_build(args: argparse.Namespace) -> int:
-    """build 子命令：卡片 → 向量 → 边 → SQLite。"""
-    out = Path(args.out)
-
-    # 实体表是可选的；没有就传空列表
-    known_entities: list[str] = []
-    if args.entities:
-        known_entities = json.loads(Path(args.entities).read_text(encoding="utf-8"))
-
-    manifest = build_cards(args.source_md, args.answers, out, known_entities)
-
-    # 重新读一遍 cards.jsonl：build_cards 已经把卡片写到磁盘，
-    # 这里用同一个列表更省事，但重读能确保「写出去的」和「算向量的」一致。
-    cards = [
-        json.loads(line)
-        for line in (out / "cards.jsonl").read_text(encoding="utf-8").splitlines()
-        if line
-    ]
-
-    embedder = make_embedder(
-        args.embedder,
-        model=args.model,
-        dim=args.dim,
-        base_url=args.base_url,
-        api_key_env=args.api_key_env,
-        dimensions=args.dimensions,
-        device=args.device,
-        batch_size=args.batch_size,
-        request_interval=args.request_interval,
-    )
-    embed_cards(cards, embedder, out)
-
-    # 向量落盘后再读回来构图：
-    # 这样图构建和 query 用的是同一份 embeddings.npy，避免内存/磁盘不一致。
-    import numpy as np
-
-    emb = np.load(out / "embeddings.npy")
-
-    edges = build_edges(cards, emb, top_k=args.top_k, min_sim=args.min_sim)
-    write_edges(edges, out)
-
-    build_index(out)
-
-    # 输出 manifest，方便脚本/CI 检查构建结果
-    print(json.dumps(manifest, ensure_ascii=False, indent=2))
-    return 0
-
-
-def _cmd_query(args: argparse.Namespace) -> int:
-    """query 子命令。"""
-    result = query_store(
-        args.store,
-        args.query,
-        top_k=args.top_k,
-        depth=args.depth,
-        alpha=args.alpha,
-        include_sensitive=args.include_sensitive,
-        include_skipped=args.include_skipped,
-        explain=args.explain,
-        mode="vector" if args.no_graph else args.mode,
-        max_hops=args.max_hops,
-        min_edge_weight=args.min_edge_weight,
-        seed_pool=args.seed_pool,
-    )
-
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-
-    print(f"query: {result['query']}")
-
-    if result.get("seeds"):
-        print(
-            "seeds:",
-            ", ".join(f"{k}:{v:.3f}" for k, v in result["seeds"]),
-        )
-
-    for card in result["cards"]:
-        print(f"\n[{card['id']}] {card['score']:.3f}  {card['title']}")
-        print(f"  {card['summary']}")
-        if card.get("path"):
-            print("  path:", " → ".join(card["path"]))
-
-    return 0
-
-
-def _cmd_stats(args: argparse.Namespace) -> int:
-    """stats 子命令。"""
-    print(json.dumps(stats(args.store), ensure_ascii=False, indent=2))
-    return 0
-
-
-def _cmd_fts(args: argparse.Namespace) -> int:
-    """fts 子命令：SQLite FTS5 关键词检索。"""
-    print(
-        json.dumps(
-            search_fts(args.store, args.query, args.limit),
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-    return 0
-
-
-def _cmd_persona(args: argparse.Namespace) -> int:
-    """persona 子命令：编译大肥鱼人设。"""
-    text = compile_persona(args.preset, args.answers)
-
-    if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
-        print(f"wrote {args.out}")
-    else:
-        print(text)
-
-    return 0
-
-
-def _cmd_summarize(args: argparse.Namespace) -> int:
-    """summarize 子命令：用模型生成卡片摘要，并可重建 store。"""
-    summarize_store(
-        args.store,
-        args.out,
-        model=args.model,
-        base_url=args.base_url,
-        api_key_env=args.api_key_env,
-        max_chars=args.max_chars,
-        batch_size=args.batch_size,
-        limit=args.limit,
-        include_sensitive=args.include_sensitive,
-        device=args.device,
-        rebuild=not args.no_rebuild,
-    )
-    return 0
 
 
 def _reader_config(args: argparse.Namespace) -> ReaderConfig:
@@ -293,10 +153,11 @@ def _cmd_observe(args: argparse.Namespace) -> int:
             card = new_term(next_id(terms), args.term, args.domain, config=config)
             upsert(terms, card)
 
-        record_evidence(
+        record_observation(
             card,
             args.kind,
             quote=args.quote,
+            context=args.context,
             source=args.source,
             time=args.time,
             weight=args.weight,
@@ -530,6 +391,22 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_evidence(evidence: list[dict]) -> None:
+    for event in evidence:
+        metadata = [event[field] for field in ("kind", "time") if event.get(field)]
+        if event.get("source"):
+            metadata.append(json.dumps(event["source"], ensure_ascii=False))
+        label = " · ".join(metadata)
+        quote = event.get("quote")
+        if isinstance(quote, str) and quote.strip():
+            print(f"    - {label}  原话 {json.dumps(quote, ensure_ascii=False)}")
+        else:
+            print(f"    - {label}  权重 {event['weight']}")
+        if event.get("context"):
+            scene = json.dumps(event["context"], ensure_ascii=False)
+            print(f"      场景 {scene}")
+
+
 def _cmd_slice(args: argparse.Namespace) -> int:
     config = _reader_config(args)
     result = reader_slice(
@@ -564,6 +441,7 @@ def _cmd_slice(args: argparse.Namespace) -> int:
                 f"  {item['term']} ({item['domain']})  "
                 f"{item['familiarity']}  {item['action']}{via}{suffix}"
             )
+            _print_evidence(item["evidence"])
     if result["available_domains"]:
         print("\n可用领域:")
         for entry in result["available_domains"]:
@@ -609,6 +487,8 @@ def _cmd_annotate(args: argparse.Namespace) -> int:
     if not text:
         raise ValueError("provide text or --file")
 
+    if args.defer_unseen and args.judge == "llm":
+        raise ValueError("--defer-unseen requires --judge off")
     extractor = make_extractor(args.extractor)
     judge = LLMJargonJudge(rules=config.jargon) if args.judge == "llm" else None
     result = annotate(
@@ -624,6 +504,7 @@ def _cmd_annotate(args: argparse.Namespace) -> int:
         now=None,
         config=config,
         min_freq=args.min_freq,
+        defer_unseen=args.defer_unseen,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -638,6 +519,8 @@ def _cmd_annotate(args: argparse.Namespace) -> int:
             f"{familiarity_id:<12} {item['action']:<10} "
             f"{judge_action:<8} {mark}"
         )
+    for candidate in result["undecided"]:
+        print(f"  待判断 {candidate['term']}  {candidate['sentence']}")
     meta = result.get("judge", {})
     if meta.get("used"):
         usage = meta.get("usage") or {}
@@ -664,6 +547,13 @@ def _cmd_revise(args: argparse.Namespace) -> int:
     if not text:
         raise ValueError("provide text or --file")
 
+    rules = config.revision
+    max_terms = rules.max_terms if args.max_terms is None else args.max_terms
+    if max_terms < 0:
+        raise ValueError("max_terms must be non-negative")
+
+    if args.selected_terms is not None and args.judge == "llm":
+        raise ValueError("--selected-terms requires --judge off")
     extractor = make_extractor(args.extractor)
     judge = LLMJargonJudge(rules=config.jargon) if args.judge == "llm" else None
     annotation = annotate(
@@ -679,15 +569,16 @@ def _cmd_revise(args: argparse.Namespace) -> int:
         now=None,
         config=config,
         min_freq=args.min_freq,
+        defer_unseen=args.selected_terms is not None,
     )
 
-    rules = config.revision
-    max_terms = rules.max_terms if args.max_terms is None else args.max_terms
-    if annotation["undefined"]:
+    annotation["undefined"] = revision_targets(annotation, args.selected_terms)
+    if annotation["undefined"] and max_terms > 0:
         reviser = LLMReviser(rules=rules)
         result = revise(annotation, reviser, max_terms=max_terms)
     else:
-        result = RevisionResult(text=text, notes="nothing to revise")
+        note = "max_terms is 0" if max_terms == 0 else "nothing to revise"
+        result = RevisionResult(text=text, notes=note)
 
     if args.json:
         print(
@@ -749,9 +640,6 @@ def _find_concept(concepts: list[dict], concept_id: str) -> dict | None:
 
 def _cmd_concept_add(args: argparse.Namespace) -> int:
     path = _concept_path(args.store)
-    concepts = load_concepts(path)
-    if _find_concept(concepts, args.concept_id) is not None:
-        raise ValueError(f"concept already exists: {args.concept_id}")
     card = new_concept(
         args.concept_id,
         args.concept,
@@ -761,11 +649,10 @@ def _cmd_concept_add(args: argparse.Namespace) -> int:
         summary=args.summary,
         prerequisites=args.prerequisite,
     )
-    errors = validate_concept(card)
-    if errors:
-        raise ValueError("invalid concept: " + "; ".join(errors))
-    concepts.append(card)
-    save_concepts(path, concepts)
+    with edit_concepts(path) as concepts:
+        if _find_concept(concepts, args.concept_id) is not None:
+            raise ValueError(f"concept already exists: {args.concept_id}")
+        concepts.append(card)
     print(json.dumps(card, ensure_ascii=False, indent=2))
     return 0
 
@@ -827,25 +714,24 @@ def _cmd_concept_walk(args: argparse.Namespace) -> int:
 
 def _cmd_glossary_add(args: argparse.Namespace) -> int:
     path = glossary_path(args.project, args.root)
-    items = load_local_terms(path)
-    card = new_local_term(
-        next_local_id(items),
-        args.term,
-        args.scope,
-        args.project,
-        definition=args.definition,
-        reason=args.reason,
-        source=args.source,
-    )
-    upsert_local_term(items, card)
-    save_local_terms(path, items)
-    print(json.dumps(card, ensure_ascii=False, indent=2))
+    with edit_local_terms(path) as items:
+        card = new_local_term(
+            next_local_id(items),
+            args.term,
+            args.scope,
+            args.project,
+            definition=args.definition,
+            reason=args.reason,
+            source=args.source,
+        )
+        saved = upsert_local_term(items, card)
+    print(json.dumps(saved, ensure_ascii=False, indent=2))
     return 0
 
 
 def _cmd_glossary_list(args: argparse.Namespace) -> int:
     if args.project:
-        items = load_local_terms(glossary_path(args.project, args.root))
+        items = load_project_terms(args.project, args.root)
     else:
         items = iter_local_terms(args.root)
     if args.scope:
@@ -864,7 +750,7 @@ def _cmd_glossary_list(args: argparse.Namespace) -> int:
 
 def _cmd_glossary_show(args: argparse.Namespace) -> int:
     if args.project:
-        items = load_local_terms(glossary_path(args.project, args.root))
+        items = load_project_terms(args.project, args.root)
     else:
         items = iter_local_terms(args.root)
     item = find_local_by_id(items, args.local_id)
@@ -912,7 +798,7 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         config=config,
     )
 
-    if annotation["undefined"] and not args.no_revise:
+    if annotation["undefined"] and not args.no_revise and config.revision.max_terms > 0:
         reviser = LLMReviser(rules=config.revision)
         revision = revise(
             annotation,
@@ -925,7 +811,7 @@ def _cmd_draft(args: argparse.Namespace) -> int:
             notes=(
                 "nothing to revise"
                 if not annotation["undefined"]
-                else "skipped by --no-revise"
+                else "skipped by --no-revise" if args.no_revise else "max_terms is 0"
             ),
         )
 
@@ -962,6 +848,10 @@ def _cmd_draft(args: argparse.Namespace) -> int:
 
     print(f"query: {args.query}  domain: {args.domain or '-'}")
     print(f"brief: {brief}")
+    for item in context["ranked"]:
+        if item["evidence"]:
+            print(f"  {item['term']} ({item['domain']})")
+            _print_evidence(item["evidence"])
     print(f"undefined: {'、'.join(annotation['undefined']) or '-'}")
     if annotation.get("local_terms"):
         print(
@@ -987,148 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    # ---- build ----
-    b = sub.add_parser(
-        "build",
-        help="build cards, embeddings, graph, and SQLite index",
-    )
-    b.add_argument("--source-md", required=True)
-    b.add_argument("--answers", required=True)
-    b.add_argument("--out", default="var/store")
-    b.add_argument(
-        "--embedder",
-        default="hash",
-        choices=["hash", "openai", "bge", "local"],
-    )
-    b.add_argument("--model", default=None)
-    b.add_argument("--dim", type=int, default=256)
-    b.add_argument(
-        "--base-url",
-        default=None,
-        help="OpenAI-compatible base URL (e.g. https://ark.cn-beijing.volces.com/api/v3)",
-    )
-    b.add_argument(
-        "--api-key-env",
-        default="OPENAI_API_KEY",
-        help="environment variable holding the API key (e.g. ARK_API_KEY)",
-    )
-    b.add_argument(
-        "--dimensions",
-        type=int,
-        default=None,
-        help="requested embedding dimensions (OpenAI-compatible APIs)",
-    )
-    b.add_argument(
-        "--device",
-        default=None,
-        help="BGE device: mps / cpu (default: auto)",
-    )
-    b.add_argument(
-        "--batch-size",
-        type=int,
-        default=10,
-        help="texts per embedding request (Ark Agent Plan: <= 10)",
-    )
-    b.add_argument(
-        "--request-interval",
-        type=float,
-        default=0.0,
-        help="seconds to sleep between embedding batches (Ark: 0.5-1.0)",
-    )
-    b.add_argument(
-        "--top-k",
-        type=int,
-        default=8,
-        help="semantic neighbors per card",
-    )
-    b.add_argument("--min-sim", type=float, default=0.15)
-    b.add_argument(
-        "--entities",
-        default=None,
-        help="JSON list of known entity names",
-    )
-    b.set_defaults(func=_cmd_build)
-
-    # ---- query ----
-    q = sub.add_parser("query", help="search the card graph")
-    q.add_argument("query")
-    q.add_argument("--store", default="var/store")
-    q.add_argument("--top-k", type=int, default=10)
-    q.add_argument("--depth", type=int, default=2)
-    q.add_argument("--alpha", type=float, default=0.85)
-    q.add_argument("--json", action="store_true")
-    q.add_argument("--explain", action="store_true")
-    q.add_argument("--include-sensitive", action="store_true")
-    q.add_argument("--include-skipped", action="store_true")
-    q.add_argument(
-        "--no-graph",
-        action="store_true",
-        help="disable PPR graph rerank (vector-only baseline)",
-    )
-    q.add_argument(
-        "--mode",
-        choices=["graph", "vector", "deep"],
-        default="graph",
-        help="retrieval mode: graph (PPR), vector (semantic only), deep (bounded non-semantic walk)",
-    )
-    q.add_argument(
-        "--max-hops",
-        type=int,
-        default=2,
-        help="deep: max non-semantic hops from the anchor",
-    )
-    q.add_argument(
-        "--min-edge-weight",
-        type=float,
-        default=0.6,
-        help="deep: ignore edges below this weight",
-    )
-    q.add_argument(
-        "--seed-pool",
-        type=int,
-        default=8,
-        help="deep: pick the anchor from this many vector seeds",
-    )
-    q.set_defaults(func=_cmd_query)
-
-    # ---- stats ----
-    s = sub.add_parser("stats", help="show store stats")
-    s.add_argument("--store", default="var/store")
-    s.set_defaults(func=_cmd_stats)
-
-    # ---- fts ----
-    f = sub.add_parser("fts", help="keyword search via SQLite FTS5")
-    f.add_argument("query")
-    f.add_argument("--store", default="var/store")
-    f.add_argument("--limit", type=int, default=20)
-    f.set_defaults(func=_cmd_fts)
-
-    # ---- persona ----
-    pe = sub.add_parser(
-        "persona",
-        help="compile a short persona brief from a preset",
-    )
-    pe.add_argument("--preset", required=True)
-    pe.add_argument("--answers", required=True)
-    pe.add_argument("--out", default=None)
-    pe.set_defaults(func=_cmd_persona)
-
-    sm = sub.add_parser(
-        "summarize",
-        help="summarize cards with an LLM and rebuild the store",
-    )
-    sm.add_argument("--store", default="var/store-links")
-    sm.add_argument("--out", default="var/store-summarized")
-    sm.add_argument("--model", default="deepseek-chat")
-    sm.add_argument("--base-url", default="https://api.deepseek.com")
-    sm.add_argument("--api-key-env", default="DEEPSEEK_API_KEY")
-    sm.add_argument("--max-chars", type=int, default=120)
-    sm.add_argument("--batch-size", type=int, default=8)
-    sm.add_argument("--limit", type=int, default=0)
-    sm.add_argument("--include-sensitive", action="store_true")
-    sm.add_argument("--device", default="mps")
-    sm.add_argument("--no-rebuild", action="store_true")
-    sm.set_defaults(func=_cmd_summarize)
+    register_legacy_commands(sub)
 
     # ---- reader terms ----
     ob = sub.add_parser("observe", help="record evidence for a term card")
@@ -1139,6 +888,9 @@ def build_parser() -> argparse.ArgumentParser:
     ob.add_argument("--project", default=None)
     ob.add_argument("--glossary-root", default="var/glossary")
     ob.add_argument("--quote", default="")
+    ob.add_argument(
+        "--context", default="", help="brief task context (requires --quote and --source)"
+    )
     ob.add_argument("--source", default="")
     ob.add_argument("--time", default=None)
     ob.add_argument("--weight", type=float, default=None)
@@ -1300,6 +1052,8 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument("text", nargs="?", default=None)
     an.add_argument("--file", default=None)
     an.add_argument("--domain", default=None)
+    an.add_argument("--defer-unseen", action="store_true",
+                    help="return undecided terms for the calling writer to assess")
     an.add_argument("--judge", choices=["off", "llm"], default="off")
     an.add_argument("--project", default=None)
     an.add_argument("--glossary-root", default="var/glossary")
@@ -1317,6 +1071,8 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("text", nargs="?", default=None)
     rv.add_argument("--file", default=None)
     rv.add_argument("--domain", default=None)
+    rv.add_argument("--selected-terms", nargs="*", default=None, metavar="TERM",
+                    help="explain these undecided terms in addition to ledger-backed gaps")
     rv.add_argument("--judge", choices=["off", "llm"], default="off")
     rv.add_argument("--project", default=None)
     rv.add_argument("--glossary-root", default="var/glossary")

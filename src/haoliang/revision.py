@@ -63,6 +63,29 @@ def apply_edits(text: str, edits: list[Edit] | tuple[Edit, ...]) -> str:
     return result
 
 
+def revision_targets(
+    annotation: dict, selected_terms: list[str] | None = None,
+) -> list[str]:
+    """Keep evidence-backed targets first, then validated choices in caller order."""
+    undefined = [str(term) for term in annotation.get("undefined", [])]
+    if selected_terms is None:
+        return undefined
+    if not isinstance(selected_terms, list):
+        raise TypeError("selected_terms must be a list of terms")
+    undecided = {item["term"].casefold(): item["term"] for item in annotation.get("undecided", [])}
+    targets: dict[str, str] = {}
+    for term in undefined:
+        targets.setdefault(term.casefold(), term)
+    for term in selected_terms:
+        if not isinstance(term, str) or not term.strip():
+            raise ValueError("selected_terms must contain non-empty strings")
+        key = term.strip().casefold()
+        if key not in undecided:
+            raise ValueError(f"selected term is not an undecided candidate in this draft: {term!r}")
+        targets.setdefault(key, undecided[key])
+    return list(targets.values())
+
+
 def revise(
     annotate_result: dict,
     reviser: Reviser,
@@ -74,8 +97,7 @@ def revise(
     No undefined terms means no editor call at all.
     """
     text = str(annotate_result.get("text", ""))
-    undefined = [str(term) for term in annotate_result.get("undefined", [])]
-    selected = undefined[: max(0, max_terms)]
+    selected = revision_targets(annotate_result)[: max(0, max_terms)]
     if not selected:
         return RevisionResult(text=text, edits=(), notes="nothing to revise")
     return reviser.revise(

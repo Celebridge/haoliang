@@ -42,6 +42,7 @@ def test_cli_observe_creates_and_appends(tmp_path: Path):
     assert len(terms) == 1
     assert terms[0]["term"] == "safepoint"
     assert terms[0]["evidence"][0]["kind"] == "used"
+    assert "context" not in terms[0]["evidence"][0]
 
     code = main(
         [
@@ -51,8 +52,16 @@ def test_cli_observe_creates_and_appends(tmp_path: Path):
             "jvm",
             "--kind",
             "explained",
+            "--quote",
+            "这个线程会等到安全点再暂停。",
+            "--context",
+            "排查 JVM 线程暂停，讨论垃圾回收怎样协调多个线程。",
+            "--source",
+            "fixture:cli",
             "--time",
             "2026-11-17",
+            "--weight",
+            "0.35",
             "--store",
             str(store),
         ]
@@ -62,6 +71,13 @@ def test_cli_observe_creates_and_appends(tmp_path: Path):
     terms = _read_terms(store)
     assert len(terms) == 1
     assert len(terms[0]["evidence"]) == 2
+    assert "context" not in terms[0]["evidence"][0]
+    evidence = terms[0]["evidence"][1]
+    assert evidence["quote"] == "这个线程会等到安全点再暂停。"
+    assert evidence["context"] == "排查 JVM 线程暂停，讨论垃圾回收怎样协调多个线程。"
+    assert evidence["source"] == "fixture:cli"
+    assert evidence["time"] == "2026-11-17T00:00:00+00:00"
+    assert evidence["weight"] == 0.35
 
 
 def test_cli_propose_creates_proposal(tmp_path: Path):

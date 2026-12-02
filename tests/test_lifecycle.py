@@ -82,6 +82,26 @@ def test_merge_moves_source_evidence_to_target():
     assert term_knowledge(target) > 0
 
 
+def test_merge_keeps_one_observation_when_logged_on_both_names():
+    source = _card("t_0001", "旧名")
+    target = _card("t_0002", "新名")
+    observation = {"quote": "这是用户原话。", "source": "codex:fixture"}
+    record_evidence(target, "used", time="2026-11-19", **observation)
+    record_evidence(source, "used", time="2026-11-20", context="当时的场景。", **observation)
+    original_time = target["last_evidence_at"]
+
+    merge_terms([source, target], source["id"], target["id"])
+
+    assert len(target["evidence"]) == 1
+    assert target["evidence"][0]["context"] == "当时的场景。"
+    assert target["last_evidence_at"] == original_time
+    assert source["evidence"] == []
+
+    restore_term(source)
+    assert source["last_evidence_at"] is None
+    assert "stability_days" not in source
+
+
 def test_restore_clears_merge_marker():
     card = _card("t_0001", "旧名")
     archive_term(card, merged_into="t_0002", reason="改名")

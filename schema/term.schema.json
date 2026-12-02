@@ -37,7 +37,17 @@
           "weight": { "type": "number", "minimum": -1, "maximum": 1 },
           "time": { "type": "string", "minLength": 1 },
           "source": { "type": "string" },
-          "quote": { "type": "string" }
+          "quote": { "type": "string" },
+          "context": { "type": "string", "pattern": "\\S" }
+        },
+        "dependentSchemas": {
+          "context": {
+            "required": ["quote", "source"],
+            "properties": {
+              "quote": { "pattern": "\\S" },
+              "source": { "pattern": "\\S" }
+            }
+          }
         },
         "additionalProperties": false
       }

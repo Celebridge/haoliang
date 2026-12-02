@@ -10,14 +10,14 @@ the domain, and a reader profile. Output is `define / skip / review`.
 
 from __future__ import annotations
 
-import json
+import math
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from .llm import ChatModel, LLMSettings, OpenAICompatibleClient, strip_code_fence
+from .llm import ChatModel, LLMSettings, OpenAICompatibleClient, parse_json_object
 from .reader_config import JargonRules
 
-JARGON_SYSTEM = """你是濠梁的术语判断器。对每个候选词做两步判断，不要改稿。
+JARGON_SYSTEM = """你是濠梁的术语判断器。对每个候选词判断语境义、术语范围和读者缺口，不要改稿。
 
 第一步：语境义（sense）
 - term：在这个句子里是领域术语、专有名词、代码标识符
@@ -133,21 +133,6 @@ def build_prompt(
 请逐个判断，返回 JSON。"""
 
 
-def _load_json(raw: str) -> dict | None:
-    text = strip_code_fence(raw)
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            return None
-    return data if isinstance(data, dict) else None
-
-
 class LLMJargonJudge:
     """One isolated call per draft for the not-in-ledger candidates."""
 
@@ -158,15 +143,7 @@ class LLMJargonJudge:
         client: ChatModel | None = None,
     ):
         self.rules = rules or JargonRules()
-        self.client = client or OpenAICompatibleClient(
-            LLMSettings(
-                model=self.rules.model,
-                base_url=self.rules.base_url,
-                api_key_env=self.rules.api_key_env,
-                temperature=self.rules.temperature,
-                max_tokens=self.rules.max_tokens,
-            )
-        )
+        self.client = client
         self.last_usage: dict[str, int] = {}
 
     def judge(
@@ -182,6 +159,16 @@ class LLMJargonJudge:
         selected = candidates[: max(0, self.rules.max_candidates)]
         if not selected:
             return []
+        if self.client is None:
+            self.client = OpenAICompatibleClient(
+                LLMSettings(
+                    model=self.rules.model,
+                    base_url=self.rules.base_url,
+                    api_key_env=self.rules.api_key_env,
+                    temperature=self.rules.temperature,
+                    max_tokens=self.rules.max_tokens,
+                )
+            )
 
         reply = self.client.complete(
             [
@@ -202,7 +189,7 @@ class LLMJargonJudge:
             response_format={"type": "json_object"},
         )
         self.last_usage = dict(reply.usage)
-        data = _load_json(reply.text)
+        data = parse_json_object(reply.text)
         if data is None:
             raise ValueError("judge output was not a valid JSON object")
 
@@ -224,7 +211,9 @@ class LLMJargonJudge:
                 continue
             try:
                 confidence = float(item.get("confidence", 0.0) or 0.0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(confidence):
                 continue
             confidence = max(0.0, min(1.0, confidence))
             sense = str(item.get("sense", "")).strip().casefold()

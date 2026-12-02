@@ -7,12 +7,13 @@ and never enter `terms.jsonl`.
 
 from __future__ import annotations
 
-import json
-import os
 import re
-import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .jsonl_store import lock_jsonl, read_jsonl, replace_jsonl
 
 LOCAL_ID_RE = re.compile(r"^g_[0-9]{4,6}$")
 SCOPES = {"project", "model"}
@@ -111,42 +112,33 @@ def validate_local_term(item: dict) -> list[str]:
 
 
 def load_local_terms(path: str | Path) -> list[dict]:
-    file = Path(path)
-    if not file.exists():
-        return []
+    return read_jsonl(Path(path))
+
+
+def load_project_terms(project: str, root: str | Path | None = None) -> list[dict]:
     return [
-        json.loads(line)
-        for line in file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        item for item in load_local_terms(glossary_path(project, root))
+        if item.get("project") == project
     ]
 
 
 def save_local_terms(path: str | Path, terms: list[dict]) -> None:
-    file = Path(path)
-    file.parent.mkdir(parents=True, exist_ok=True)
     for item in terms:
         errors = validate_local_term(item)
         if errors:
             raise ValueError(
                 f"invalid local term {item.get('id')}: " + "; ".join(errors)
             )
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=file.parent,
-        prefix=file.name + ".",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        tmp = Path(handle.name)
-        try:
-            for item in terms:
-                handle.write(json.dumps(item, ensure_ascii=False) + "\n")
-        except Exception:
-            handle.close()
-            tmp.unlink(missing_ok=True)
-            raise
-    os.replace(tmp, file)
+    replace_jsonl(Path(path), terms)
+
+
+@contextmanager
+def edit_local_terms(path: str | Path) -> Iterator[list[dict]]:
+    file = Path(path)
+    with lock_jsonl(file):
+        terms = load_local_terms(file)
+        yield terms
+        save_local_terms(file, terms)
 
 
 def next_local_id(terms: list[dict]) -> str:
@@ -159,7 +151,9 @@ def next_local_id(terms: list[dict]) -> str:
     return f"g_{max(numbers, default=0) + 1:04d}"
 
 
-def upsert_local_term(terms: list[dict], item: dict) -> dict:
+def upsert_local_term(
+    terms: list[dict], item: dict, *, allow_sensitive: bool = True
+) -> dict:
     key = (
         str(item["term"]).casefold(),
         str(item["project"]),
@@ -171,6 +165,8 @@ def upsert_local_term(terms: list[dict], item: dict) -> dict:
             str(existing.get("project", "")),
             str(existing.get("scope", "")),
         ) == key:
+            if not allow_sensitive and existing.get("sensitivity") == "sensitive":
+                raise PermissionError("cannot update a sensitive glossary entry")
             existing.update(
                 {
                     "definition": item.get("definition")
@@ -229,9 +225,5 @@ def find_local_term_in_root(
     project: str | None = None,
 ) -> dict | None:
     if project:
-        return find_local_term(
-            load_local_terms(glossary_path(project, root)),
-            term,
-            project=project,
-        )
+        return find_local_term(load_project_terms(project, root), term)
     return find_local_term(iter_local_terms(root), term)

@@ -163,6 +163,37 @@ def test_baseline_survives_more_than_a_few_days(tmp_path):
     assert familiarity(card, now=week_later, config=config)["id"] == "usable"
 
 
+def test_reimport_of_same_score_preserves_observation_date(tmp_path):
+    config = load_config()
+    entries = [("db", "联合索引", "2")]
+    scale = {"2": "usable"}
+    apply_entries(tmp_path, entries, now=NOW, config=config, score_to_level=scale)
+    before = load_terms(tmp_path)
+
+    later = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    report = apply_entries(tmp_path, entries, now=later, config=config, score_to_level=scale)
+
+    assert report["unchanged"] == 1
+    assert load_terms(tmp_path) == before
+
+
+def test_conflicting_baseline_scores_on_aliases_abort_transaction(tmp_path):
+    config = load_config()
+    card = new_term("t_0001", "联合索引", "db", aliases=["复合索引"], config=config)
+    save_terms(tmp_path, [card])
+
+    with pytest.raises(ValueError, match="conflicting scores for aliases"):
+        apply_entries(
+            tmp_path,
+            [("db", "联合索引", "2"), ("db", "复合索引", "3")],
+            now=NOW,
+            config=config,
+            score_to_level={"2": "usable", "3": "explainable"},
+        )
+
+    assert load_terms(tmp_path) == [card]
+
+
 def test_import_never_overwrites_user_evidence(tmp_path):
     spec, entries = _entries()
     config = load_config()

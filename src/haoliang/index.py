@@ -13,36 +13,24 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 
+from .graph import load_edges
 from .query import load_cards
 
 
 def build_index(store_dir: str | Path) -> Path:
     """重建 index.sqlite，并返回数据库路径。
 
-    每次 build 都删掉旧库重建：492 张卡的数据量很小，
-    全量重建比做增量迁移简单、可靠。
+    在同一个 SQLite 事务中重建卡片、全文索引和边。
     """
     store_dir = Path(store_dir)
     cards = load_cards(store_dir)
 
-    edges_path = store_dir / "edges.jsonl"
-    edges = (
-        [
-            json.loads(line)
-            for line in edges_path.read_text(encoding="utf-8").splitlines()
-            if line
-        ]
-        if edges_path.exists()
-        else []
-    )
+    edges = load_edges(store_dir)
 
     db_path = store_dir / "index.sqlite"
-    if db_path.exists():
-        db_path.unlink()  # 删除旧文件
 
     # sqlite3.connect 返回 Connection；with 语句在这里不一定自动关闭，
     # 所以下面用 try/finally 显式 close()。
@@ -52,6 +40,10 @@ def build_index(store_dir: str | Path) -> Path:
         conn.executescript(
             """
             PRAGMA journal_mode=WAL;
+            BEGIN IMMEDIATE;
+            DROP TABLE IF EXISTS cards_fts;
+            DROP TABLE IF EXISTS edges;
+            DROP TABLE IF EXISTS cards;
 
             CREATE TABLE cards(
               id TEXT PRIMARY KEY,
@@ -128,7 +120,10 @@ def build_index(store_dir: str | Path) -> Path:
     return db_path
 
 
-def search_fts(store_dir: str | Path, query: str, limit: int = 20) -> list[dict]:
+def search_fts(
+    store_dir: str | Path, query: str, limit: int = 20, *,
+    include_sensitive: bool = False, include_skipped: bool = False,
+) -> list[dict]:
     """用 FTS5 做关键词检索。
 
     注意：FTS5 的 MATCH 语法不是普通 SQL 的 LIKE。
@@ -137,18 +132,33 @@ def search_fts(store_dir: str | Path, query: str, limit: int = 20) -> list[dict]
     - 短语：`"第一份工作"`
     """
     db_path = Path(store_dir) / "index.sqlite"
-    conn = sqlite3.connect(db_path)
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    # The SQLite file is a derived index. Cards may have since been removed,
+    # edited or marked sensitive without an index rebuild.
+    current = {
+        card["id"]: (card.get("title"), card.get("summary"), card.get("text"),
+                     card.get("section"), card.get("thread"))
+        for card in load_cards(store_dir)
+        if (include_sensitive or card.get("sensitivity") != "sensitive")
+        and (include_skipped or card.get("status") != "skipped")
+    }
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
+        conn.create_function("current_card", 6, lambda cid, *fields: current.get(cid) == fields)
         rows = conn.execute(
             """
             SELECT c.id, c.section, c.thread, c.title, c.summary, c.sensitivity, c.status
             FROM cards_fts f
             JOIN cards c ON c.id = f.id
             WHERE cards_fts MATCH ?
+              AND current_card(c.id, c.title, c.summary, c.text, c.section, c.thread)
+              AND (? OR c.sensitivity IS NOT 'sensitive')
+              AND (? OR c.status IS NOT 'skipped')
             ORDER BY rank
             LIMIT ?
             """,
-            (query, limit),
+            (query, include_sensitive, include_skipped, limit),
         ).fetchall()
     finally:
         conn.close()

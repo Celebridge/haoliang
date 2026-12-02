@@ -20,6 +20,7 @@ TERM_ID_RE = re.compile(r"^t_[0-9]{4,6}$")
 STATUSES = {"proposal", "canon", "archived"}
 AUTHORS = {"player", "ai-proposed", "imported"}
 SENSITIVITIES = {"private", "sensitive"}
+OBSERVE_KINDS = {"asked", "used", "no_question", "applied", "explained", "corrected"}
 
 
 def _now() -> datetime:
@@ -183,6 +184,7 @@ def record_evidence(
     *,
     quote: str = "",
     source: str = "",
+    context: str = "",
     time: str | None = None,
     weight: float | None = None,
     config: ReaderConfig | None = None,
@@ -191,6 +193,7 @@ def record_evidence(
 
     `kind` 的默认权重来自配置；传入 `weight` 可以覆盖，用于实验或自定义证据。
     """
+    context = _checked_context(context, quote, source)
     cfg = config or load_config()
     if weight is None:
         if kind not in cfg.evidence_weights:
@@ -201,15 +204,16 @@ def record_evidence(
         raise ValueError("evidence weight must be in [-1, 1]")
 
     event_time = _require_time(time) or _now()
-    card.setdefault("evidence", []).append(
-        {
-            "kind": kind,
-            "weight": weight,
-            "time": event_time.isoformat(),
-            "source": source,
-            "quote": quote,
-        }
-    )
+    event = {
+        "kind": kind,
+        "weight": weight,
+        "time": event_time.isoformat(),
+        "source": source,
+        "quote": quote,
+    }
+    if context:
+        event["context"] = context
+    card.setdefault("evidence", []).append(event)
 
     last = _parse_time(card.get("last_evidence_at"))
     if last is None or event_time > last:
@@ -225,6 +229,52 @@ def record_evidence(
     )
     card["updated_at"] = event_time.isoformat()
     return card
+
+
+def _checked_context(context: str, quote: str, source: str) -> str:
+    if not isinstance(context, str):
+        raise TypeError("context must be a string")
+    context = context.strip()
+    if context and not all(isinstance(value, str) and value.strip() for value in (quote, source)):
+        raise ValueError("context requires a non-empty quote and source")
+    return context
+
+
+def _observation_key(kind: str, quote: str, source: str) -> tuple[str, str, str] | None:
+    if kind in OBSERVE_KINDS and quote.strip() and source.strip():
+        return kind, quote, source
+    return None
+
+
+def record_observation(
+    card: dict,
+    kind: str,
+    *,
+    quote: str = "",
+    source: str = "",
+    context: str = "",
+    time: str | None = None,
+    weight: float | None = None,
+    config: ReaderConfig | None = None,
+) -> bool:
+    """Record one observation or fill in missing context. Return whether it was added."""
+    context = _checked_context(context, quote, source)
+    key = _observation_key(kind, quote, source)
+    if key is not None:
+        for event in card.get("evidence", []):
+            if (event.get("kind"), event.get("quote"), event.get("source")) != key:
+                continue
+            _require_time(time)
+            if weight is not None and not -1.0 <= float(weight) <= 1.0:
+                raise ValueError("evidence weight must be in [-1, 1]")
+            if context and not event.get("context"):
+                event["context"] = context
+            return False
+    record_evidence(
+        card, kind, quote=quote, source=source, context=context, time=time, weight=weight,
+        config=config,
+    )
+    return True
 
 
 def add_pending_review(
@@ -321,6 +371,10 @@ def restore_term(card: dict, *, now: datetime | None = None) -> dict:
     card.pop("merged_into", None)
     card.pop("archived_at", None)
     card.pop("archive_reason", None)
+    if not card.get("evidence"):
+        # A merged source can still carry metadata from its moved evidence.
+        card["last_evidence_at"] = None
+        card.pop("stability_days", None)
     card["updated_at"] = _as_utc(now or _now()).isoformat()
     return card
 
@@ -377,36 +431,33 @@ def merge_terms(
         target["sensitivity"] = "sensitive"
     source_evidence = source.get("evidence", [])
     if source_evidence:
-        existing_keys = {
-            (
-                event.get("kind"),
-                event.get("time"),
-                event.get("source"),
-                event.get("quote"),
+        def event_key(event: dict) -> tuple:
+            kind, quote, source = (
+                event.get("kind") or "", event.get("quote") or "", event.get("source") or "",
             )
-            for event in target.get("evidence", [])
+            return _observation_key(kind, quote, source) or (kind, quote, source, event.get("time"))
+
+        target_evidence = target.setdefault("evidence", [])
+        existing_events = {
+            event_key(event): event for event in target_evidence
         }
         for event in source_evidence:
-            key = (
-                event.get("kind"),
-                event.get("time"),
-                event.get("source"),
-                event.get("quote"),
-            )
-            if key not in existing_keys:
-                target.setdefault("evidence", []).append(dict(event))
-                existing_keys.add(key)
+            key = event_key(event)
+            existing = existing_events.get(key)
+            if existing is None:
+                item = dict(event)
+                target_evidence.append(item)
+                existing_events[key] = item
+            elif event.get("context") and not existing.get("context"):
+                existing["context"] = event["context"]
         source["evidence"] = []
-    source_last = _parse_time(source.get("last_evidence_at"))
-    target_last = _parse_time(target.get("last_evidence_at"))
-    if source_last is not None and (
-        target_last is None or source_last > target_last
-    ):
-        target["last_evidence_at"] = source_last.isoformat()
-    target["stability_days"] = max(
-        float(target.get("stability_days") or 0.0),
-        float(source.get("stability_days") or 0.0),
-    )
+        times = (_parse_time(event.get("time")) for event in target_evidence)
+        latest = max((moment for moment in times if moment is not None), default=None)
+        target["last_evidence_at"] = latest.isoformat() if latest is not None else None
+        target["stability_days"] = max(
+            float(target.get("stability_days") or 0.0),
+            float(source.get("stability_days") or 0.0),
+        )
 
     # Union domains so "old name in domain X" keeps resolving after the merge.
     target_domains: list[str] = []
@@ -644,6 +695,15 @@ def validate_term(card: dict) -> list[str]:
         weight = event.get("weight")
         if not isinstance(weight, (int, float)) or not -1.0 <= float(weight) <= 1.0:
             errors.append(f"evidence[{index}].weight must be in [-1, 1]")
+        if "context" in event:
+            try:
+                context = _checked_context(
+                    event["context"], event.get("quote", ""), event.get("source", ""),
+                )
+                if not context:
+                    errors.append(f"evidence[{index}].context must not be blank")
+            except (TypeError, ValueError) as exc:
+                errors.append(f"evidence[{index}]: {exc}")
 
     if card.get("status") == "canon" and not evidence:
         errors.append("canon term must have at least one evidence item")

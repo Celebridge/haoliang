@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import math
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -26,6 +26,14 @@ from pathlib import Path
 import numpy as np
 
 from .embed import load_embeddings
+from .llm import (
+    DEEPSEEK_API_KEY_ENV,
+    DEEPSEEK_API_URL,
+    DEEPSEEK_DEFAULT_MODEL,
+    LLMSettings,
+    OpenAICompatibleClient,
+    parse_json_object,
+)
 from .query import load_cards
 
 RELATIONS = {
@@ -110,28 +118,27 @@ class EdgeExtractor:
 
     def __init__(
         self,
-        model: str = "deepseek-chat",
-        base_url: str = "https://api.deepseek.com",
-        api_key_env: str = "DEEPSEEK_API_KEY",
+        model: str = DEEPSEEK_DEFAULT_MODEL,
+        base_url: str = DEEPSEEK_API_URL,
+        api_key_env: str = DEEPSEEK_API_KEY_ENV,
         max_out: int = 4,
         relations: tuple[str, ...] | None = None,
     ):
-        try:
-            from openai import OpenAI
-        except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("Install haoliang[openai] to use edges-llm") from exc
-
-        key = os.environ.get(api_key_env)
-        if not key:
-            raise RuntimeError(f"{api_key_env} is not set")
-
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.model = model
         self.max_out = max_out
         self.relations = tuple(relations or DEFAULT_RELATIONS)
         unknown = [r for r in self.relations if r not in RELATIONS]
         if unknown:
             raise ValueError(f"unknown relations: {unknown}")
+        self.client = OpenAICompatibleClient(
+            LLMSettings(
+                model=model,
+                base_url=base_url,
+                api_key_env=api_key_env,
+                temperature=0.0,
+                max_tokens=1200,
+                timeout=600.0,
+            )
+        )
 
     def _system_prompt(self) -> str:
         rels = "\n".join(f"- {k}: {RELATIONS[k]}" for k in self.relations)
@@ -177,6 +184,8 @@ class EdgeExtractor:
 - confidence 低于 0.7 不要输出"""
 
     def extract(self, anchor: dict, candidates: list[dict]) -> list[dict]:
+        if self.max_out <= 0:
+            return []
         payload = {
             "anchor": {
                 "id": anchor["id"],
@@ -197,32 +206,36 @@ class EdgeExtractor:
                 for c in candidates
             ],
         }
-        resp = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0.0,
-            max_tokens=1200,
+        reply = self.client.complete(
             response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": self._system_prompt()},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         )
-        content = (resp.choices[0].message.content or "{}").strip()
-        if content.startswith("```"):
-            content = content.strip("`").removeprefix("json").strip()
-        data = json.loads(content)
-        raw = data.get("edges", []) or []
+        data = parse_json_object(reply.text)
+        if data is None or not isinstance(data.get("edges"), list):
+            raise ValueError("edge output must contain an edges list")
+        raw = data["edges"]
 
-        allowed_ids = {anchor["id"]} | {c["id"] for c in candidates}
+        anchor_id = anchor["id"]
+        allowed_ids = {anchor_id} | {c["id"] for c in candidates}
         by_id = {c["id"]: c for c in candidates}
         by_id[anchor["id"]] = anchor
 
         kept: list[dict] = []
         for item in raw:
+            if not isinstance(item, dict):
+                continue
             src = str(item.get("src", ""))
             dst = str(item.get("dst", ""))
             relation = str(item.get("type", ""))
-            if src not in allowed_ids or dst not in allowed_ids or src == dst:
+            if (
+                src not in allowed_ids
+                or dst not in allowed_ids
+                or src == dst
+                or anchor_id not in {src, dst}
+            ):
                 continue
             if relation not in self.relations:
                 continue
@@ -232,11 +245,14 @@ class EdgeExtractor:
                 continue
             if not self._check_evidence(src, dst, item.get("evidence", ""), by_id):
                 continue
-            item["src"], item["dst"], item["type"] = src, dst, relation
-            kept.append(item)
-            if len(kept) >= self.max_out:
-                break
-        return kept
+            try:
+                confidence = float(item.get("confidence", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                continue
+            kept.append(item | {"src": src, "dst": dst, "type": relation, "confidence": confidence})
+        return sorted(kept, key=lambda item: item["confidence"], reverse=True)[:self.max_out]
 
     def _check_evidence(self, src, dst, evidence, by_id) -> bool:
         """证据必须是两张卡摘要里原样出现的短语。
@@ -246,14 +262,10 @@ class EdgeExtractor:
         text = str(evidence or "").strip()
         if len(text) < 2:
             return False
-        pool = "".join(
-            (by_id[src].get("summary") or "")
-            + (by_id[dst].get("summary") or "")
-            + (by_id[src].get("text") or "")[:400]
-            + (by_id[dst].get("text") or "")[:400]
+        return any(
+            text in (card.get("summary") or (card.get("text") or "")[:200])
+            for card in (by_id[src], by_id[dst])
         )
-        compact = "".join(pool.split())
-        return "".join(text.split()) in compact
 
     def _check_rule4(self, src, dst, relation, by_id) -> bool:
         """汇总卡之间只允许 part_of。"""
@@ -395,9 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="haoliang-edges-llm")
     parser.add_argument("--store", default="var/store-summarized")
     parser.add_argument("--out", default="var/edges-llm.jsonl")
-    parser.add_argument("--model", default="deepseek-chat")
-    parser.add_argument("--base-url", default="https://api.deepseek.com")
-    parser.add_argument("--api-key-env", default="DEEPSEEK_API_KEY")
+    parser.add_argument("--model", default=DEEPSEEK_DEFAULT_MODEL)
+    parser.add_argument("--base-url", default=DEEPSEEK_API_URL)
+    parser.add_argument("--api-key-env", default=DEEPSEEK_API_KEY_ENV)
     parser.add_argument("--candidates", type=int, default=20)
     parser.add_argument("--max-out", type=int, default=2)
     parser.add_argument("--min-confidence", type=float, default=0.7)

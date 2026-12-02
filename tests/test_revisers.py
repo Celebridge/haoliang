@@ -174,7 +174,7 @@ def test_revision_rules_come_from_config():
 
     assert rules.max_terms == 5
     assert rules.max_revisions_per_turn == 1
-    assert rules.model == "deepseek-chat"
+    assert rules.model == "deepseek-flash"
 
 
 def test_editor_prompt_puts_the_draft_before_the_terms():

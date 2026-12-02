@@ -89,11 +89,15 @@ def create_server(
                     if name == "haoliang_brief":
                         fields["matched_terms"] = result["coverage"]["terms"]
                     elif name == "haoliang_observe":
-                        fields["evidence_written"] = 1
+                        fields["evidence_written"] = result["evidence_written"]
                     elif name == "haoliang_annotate":
                         judge = result["judge"]
                         fields["reviews_written"] = judge["reviews_written"]
                         fields["local_terms_written"] = judge["local_terms_written"]
+                        if judge["error"]:
+                            fields["judge_fallback"] = True
+                    elif name == "haoliang_revise" and result["judge_error"]:
+                        fields["judge_fallback"] = True
                     return result
                 finally:
                     record_activity(
@@ -117,8 +121,11 @@ def create_server(
         """Use for a requested term-familiarity lookup or before explaining
         when depth depends on familiarity still unclear from the conversation.
 
-        Call once with the current question and any known domain. A role or
-        tech stack alone is inconclusive. Zero coverage.candidate_terms means no matches.
+        Call once with the current question and any known domain. Keep the task,
+        object, and conditions if they affect the meaning. Zero coverage.candidate_terms
+        means no matches. Each matched term includes all its historical evidence.
+        Use the available quotes and contexts to judge which premises fit this question.
+        Follow the current request and explain the mechanism asked about.
         """
         return service.brief(
             query,
@@ -140,25 +147,38 @@ def create_server(
         record_reviews: bool | None = None,
         record_local_terms: bool | None = None,
         project: str | None = None,
+        defer_unseen: bool | None = None,
     ) -> dict:
-        """Inspect a draft for undefined terms and internal jargon.
+        """Inspect a draft before adding term explanations.
 
-        For a read-only review, pass record_reviews=false and record_local_terms=false.
-        Both default to true in write mode.
+        By default, undefined lists ledger-backed explanation targets.
+        undecided contains candidates with insufficient evidence and their sentences.
+        Use the current draft and user request to decide which need a short explanation.
+        To edit, call haoliang_revise with the same text, domain and project and pass
+        chosen undecided terms in priority order as selected_terms. Pass [] for ledger terms alone.
+
+        Pass defer_unseen=false for the legacy local policy. An explicit judge=true
+        uses the external judge. Its recording flags default to true in write mode.
+        Pass both recording flags as false for read-only external judging.
         """
+        record_by_default = judge and service.allow_write
         return service.annotate(
             text,
             domain=domain,
             judge=judge,
             record_reviews=(
-                service.allow_write if record_reviews is None else record_reviews
+                record_by_default if record_reviews is None else record_reviews
             ),
             record_local_terms=(
-                service.allow_write
+                record_by_default
                 if record_local_terms is None
                 else record_local_terms
             ),
             project=project,
+            defer_unseen=(
+                not (judge or record_reviews or record_local_terms)
+                if defer_unseen is None else defer_unseen
+            ),
         )
 
     @logged_tool("haoliang_revise")
@@ -170,10 +190,14 @@ def create_server(
         record_reviews: bool | None = None,
         record_local_terms: bool | None = None,
         project: str | None = None,
+        selected_terms: list[str] | None = None,
     ) -> dict:
         """Add missing definitions directly to a draft in one call.
 
-        record_reviews and record_local_terms default to false.
+        Pass selected_terms from annotate.undecided with the same draft, domain and
+        project. An empty list edits ledger-backed terms only. Omit selected_terms
+        for the legacy standalone policy. Selections require judge=false and both
+        recording flags false. The existing max_terms budget applies.
         """
         # revise is documented as a read tool. Writes stay opt-in so one
         # editor call cannot create pending reviews as a side effect.
@@ -189,6 +213,7 @@ def create_server(
                 False if record_local_terms is None else record_local_terms
             ),
             project=project,
+            selected_terms=selected_terms,
         )
 
     @logged_tool("haoliang_observe")
@@ -199,10 +224,16 @@ def create_server(
         quote: str = "",
         source: str = "",
         scope: str = "domain",
+        context: str = "",
     ) -> dict:
         """When the user's own words this turn ask what a domain term means
         (asked) or accurately use, explain, apply, or correct it (used, explained,
         applied, corrected), record that evidence once with a short verbatim quote and source.
+
+        If the quote needs background, add context: one or two sentences from
+        the conversation about the task, object, or action at the time. Omit it
+        when the quote is clear on its own or the background is unknown.
+        Describe what happened. Leave out guesses about mastery or future preferences.
 
         Skip bare mentions, silence, third-party text, sensitive content, and internal jargon.
         """
@@ -213,6 +244,7 @@ def create_server(
             quote=quote,
             source=source,
             scope=scope,
+            context=context,
         )
 
     @logged_tool("haoliang_propose")

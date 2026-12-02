@@ -235,6 +235,7 @@ def apply_entries(
         }
 
         seen: dict[tuple[str, str], str] = {}
+        matched_cards: dict[str, float] = {}
         for domain, term, score in entries:
             key = (domain, term.casefold())
             if key in seen:
@@ -284,8 +285,27 @@ def apply_entries(
                     config=config,
                 )
                 upsert(terms, card)
+                matched_cards[card["id"]] = weight
                 report["created"] += 1
             else:
+                card_id = card["id"]
+                if card_id in matched_cards:
+                    if matched_cards[card_id] != weight:
+                        raise ValueError(f"conflicting scores for aliases on card {card_id}")
+                    report["unchanged"] += 1
+                    continue
+                matched_cards[card_id] = weight
+                evidence = card["evidence"]
+                if weight <= 0 and card.get("status") == "canon":
+                    report["skipped"].append((term, "cannot clear the only evidence of a canon card"))
+                    continue
+                if (weight <= 0 and not evidence) or (
+                    len(evidence) == 1
+                    and evidence[0].get("weight") == weight
+                    and evidence[0].get("quote") == f"基线问卷自评：{level_id}"
+                ):
+                    report["unchanged"] += 1
+                    continue
                 report["updated"] += 1
 
             _drop_baseline_evidence(card)

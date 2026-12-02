@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -48,6 +49,8 @@ class HashEmbedder:
     name = "hash"
 
     def __init__(self, dim: int = 256):
+        if dim < 1:
+            raise ValueError("embedding dimension must be positive")
         self.dim = dim
         self.model = f"hash-char-ngram-{dim}"
 
@@ -175,11 +178,10 @@ class OpenAIEmbedder:
                     time.sleep(2**attempt)
 
             # API 返回的顺序不保证和输入一致；按 item.index 排回去
-            vectors = [
-                item.embedding
-                for item in sorted(resp.data, key=lambda x: x.index)
-            ]
-            all_vectors.extend(vectors)
+            ordered = sorted(resp.data, key=lambda item: item.index)
+            if [item.index for item in ordered] != list(range(len(batch))):
+                raise ValueError("embedding response did not return one vector per input")
+            all_vectors.extend(item.embedding for item in ordered)
 
             # 主动放慢节奏，避免下一批立刻撞上限流
             if self.request_interval and batch_no < len(batches) - 1:
@@ -279,18 +281,55 @@ def make_embedder(
     raise ValueError(f"unknown embedder: {name}")
 
 
+_cached_embedder = lru_cache(maxsize=4)(make_embedder)
+
+
+def embedder_from_meta(meta: dict, *, device: str | None = None) -> Embedder:
+    """Restore the model, endpoint, credential reference and dimensions as a unit."""
+    return _cached_embedder(
+        meta.get("provider", "hash"), model=meta.get("model"), dim=int(meta.get("dim", 256)),
+        base_url=meta.get("base_url"), api_key_env=meta.get("api_key_env", "OPENAI_API_KEY"),
+        dimensions=meta.get("dimensions"), device=device, batch_size=int(meta.get("batch_size", 10)),
+        request_interval=float(meta.get("request_interval", 0.0)),
+    )
+
+
+def embedding_input_digest(cards: list[dict]) -> str:
+    data = [[card["id"], card_text(card)] for card in cards]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
+
+
+def matrix_digest(matrix: np.ndarray) -> str:
+    """Detect a matrix paired with metadata from a different build."""
+    return hashlib.sha256(np.ascontiguousarray(matrix).ravel().view(np.uint8)).hexdigest()
+
+
 def embed_cards(
     cards: list[dict],
     embedder: Embedder,
     out_dir: str | Path,
+    *,
+    include_sensitive: bool = False,
 ) -> dict:
     """把每张卡转成向量，保存为 embeddings.npy，并写 embedding_meta.json。
 
     .npy 是 numpy 的二进制矩阵格式；meta 里记录 provider/model/dim/ids，
     检索时必须用同一个模型重新编码 query，否则向量空间对不上。
     """
+    if embedder.name == "openai" and not include_sensitive and any(
+        c.get("sensitivity") == "sensitive" for c in cards
+    ):
+        raise ValueError("remote embedding of sensitive cards requires --include-sensitive")
     texts = [card_text(card) for card in cards]
     matrix = embedder.embed(texts)
+    return write_embeddings(cards, matrix, embedder, out_dir)
+
+
+def write_embeddings(
+    cards: list[dict], matrix: np.ndarray, embedder: Embedder, out_dir: str | Path,
+) -> dict:
+    if matrix.ndim != 2 or len(matrix) != len(cards) or not np.isfinite(matrix).all():
+        raise ValueError("embedder returned an invalid matrix for the input cards")
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -303,6 +342,8 @@ def embed_cards(
         "dim": int(matrix.shape[1]) if matrix.ndim == 2 else embedder.dim,
         "count": int(matrix.shape[0]),
         "ids": [card["id"] for card in cards],
+        "input_digest": embedding_input_digest(cards),
+        "matrix_digest": matrix_digest(matrix),
     }
 
     # 记录 query 时重建 embedder 所需的非敏感配置（不要写 key 本身）
@@ -340,7 +381,13 @@ def load_embeddings(store_dir: str | Path) -> tuple[np.ndarray, dict]:
     store_dir = Path(store_dir)
     matrix = np.load(store_dir / "embeddings.npy")
     meta = json.loads((store_dir / "embedding_meta.json").read_text(encoding="utf-8"))
-    return matrix.astype(np.float32), meta
+    if matrix.ndim != 2 or matrix.shape != (
+        meta.get("count", len(matrix)), meta.get("dim", matrix.shape[-1])
+    ):
+        raise ValueError("embedding matrix and metadata disagree; rebuild the store")
+    if "matrix_digest" in meta and meta["matrix_digest"] != matrix_digest(matrix):
+        raise ValueError("matrix checksum disagrees with embedding metadata; rebuild the store")
+    return matrix.astype(np.float32, copy=False), meta
 
 
 def cosine(query: np.ndarray, matrix: np.ndarray) -> np.ndarray:

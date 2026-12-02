@@ -106,6 +106,7 @@ def test_judge_skips_malformed_confidence_without_losing_batch():
             "decisions": [
                 {"term": "容器", "action": "define", "confidence": "high"},
                 {"term": "Pod", "action": "skip", "confidence": 0.9},
+                {"term": "Service", "action": "define", "confidence": "NaN"},
             ]
         }
     )
@@ -116,6 +117,7 @@ def test_judge_skips_malformed_confidence_without_losing_batch():
         [
             {"term": "容器", "sentence": "容器。", "status": "not_in_ledger"},
             {"term": "Pod", "sentence": "Pod。", "status": "not_in_ledger"},
+            {"term": "Service", "sentence": "Service。", "status": "not_in_ledger"},
         ],
         domain="k8s",
     )
@@ -340,6 +342,32 @@ def test_judge_failure_falls_back_to_define(tmp_path):
 
     assert "容器" in result["undefined"]
     assert "provider down" in result["judge"]["error"]
+
+
+def test_provider_setup_failure_keeps_local_annotation(tmp_path, monkeypatch):
+    store, now = _seed(tmp_path)
+    attempts = []
+
+    def unavailable(settings):
+        attempts.append(settings)
+        raise RuntimeError("fixture provider credentials unavailable")
+
+    monkeypatch.setattr("haoliang.jargon.OpenAICompatibleClient", unavailable)
+    judge = LLMJargonJudge()
+    assert judge.judge("", []) == []
+    assert not attempts
+
+    result = annotate(
+        store,
+        "容器 负责隔离。",
+        domain="k8s",
+        judge=judge,
+        now=now,
+    )
+
+    assert "容器" in result["undefined"]
+    assert "fixture provider credentials unavailable" in result["judge"]["error"]
+    assert len(attempts) == 1
 
 
 def test_jargon_config_is_loaded():

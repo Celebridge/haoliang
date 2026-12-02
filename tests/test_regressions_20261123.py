@@ -137,7 +137,7 @@ def test_domain_fallback_uses_explain_not_level_id(tmp_path):
     assert [item["term"] for item in result["ranked"]] == ["GC"]
 
 
-def test_zero_budget_domain_profile_still_reports_advice(tmp_path):
+def test_zero_budget_domain_profile_reports_counts_without_names(tmp_path):
     config = load_config()
     card = _card("t_0001", "GC")
     record_evidence(card, "self_report", time=NOW.isoformat(), config=config)
@@ -152,7 +152,8 @@ def test_zero_budget_domain_profile_still_reports_advice(tmp_path):
     )
 
     assert result["counts"]["terms"] == 1
-    assert "GC" in result["advice"]
+    assert "预算为 0" in result["advice"]
+    assert "GC" not in result["advice"]
 
 
 def test_brief_coverage_counts_query_hits_not_domain_cards(tmp_path):

@@ -12,16 +12,16 @@ are derived from them so they cannot drift away from the ledger.
 
 from __future__ import annotations
 
-import json
-import os
 import re
-import tempfile
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .jsonl_store import lock_jsonl, read_jsonl, replace_jsonl
 from .reader_config import ReaderConfig, load_config
-from .term_store import card_domains
+from .term_store import TermIndex, card_domains
 from .terms import familiarity
 
 CONCEPT_ID_RE = re.compile(r"^c_[0-9]{4,6}$")
@@ -134,14 +134,7 @@ def validate_concept(card: dict) -> list[str]:
 
 
 def load_concepts(path: str | Path) -> list[dict]:
-    file = Path(path)
-    if not file.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    return read_jsonl(Path(path))
 
 
 def concepts_path(store: str | Path) -> Path:
@@ -190,8 +183,6 @@ def walk_concept(
 
 
 def save_concepts(path: str | Path, concepts: list[dict]) -> None:
-    file = Path(path)
-    file.parent.mkdir(parents=True, exist_ok=True)
     # Validate everything before touching the destination. Otherwise a bad
     # card in the middle would truncate the file and lose the rest.
     for card in concepts:
@@ -200,23 +191,16 @@ def save_concepts(path: str | Path, concepts: list[dict]) -> None:
             raise ValueError(
                 f"invalid concept {card.get('id')}: " + "; ".join(errors)
             )
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=file.parent,
-        prefix=file.name + ".",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        tmp = Path(handle.name)
-        try:
-            for card in concepts:
-                handle.write(json.dumps(card, ensure_ascii=False) + "\n")
-        except Exception:
-            handle.close()
-            tmp.unlink(missing_ok=True)
-            raise
-    os.replace(tmp, file)
+    replace_jsonl(Path(path), concepts)
+
+
+@contextmanager
+def edit_concepts(path: str | Path) -> Iterator[list[dict]]:
+    file = Path(path)
+    with lock_jsonl(file):
+        concepts = load_concepts(file)
+        yield concepts
+        save_concepts(file, concepts)
 
 
 def concepts_for_term(
@@ -224,15 +208,17 @@ def concepts_for_term(
     term_id: str,
     *,
     include_sensitive: bool = False,
+    term_index: TermIndex | None = None,
 ) -> list[dict]:
     """Return the concept cards that contain one term.
 
     Sensitive concept labels are not recalled by default.
     """
+    member_ids = set(term_index.member_ids_for_card(term_id)) if term_index else {term_id}
     return [
         card
         for card in concepts
-        if term_id in card.get("members", [])
+        if member_ids.intersection(card.get("members", []))
         and (include_sensitive or card.get("sensitivity") != "sensitive")
     ]
 

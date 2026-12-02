@@ -29,11 +29,10 @@ from .concepts import (
 )
 from .extractors import TermCandidate, TermExtractor, make_extractor
 from .glossary import (
+    edit_local_terms,
     glossary_path,
-    load_local_terms,
     new_local_term,
     next_local_id,
-    save_local_terms,
     upsert_local_term,
 )
 from .jargon import JargonJudge, sentence_for
@@ -320,6 +319,12 @@ def _is_code_fragment(text: str, start: int, end: int) -> bool:
     right = end
     while right < len(text) and text[right] in CODE_CHARS:
         right += 1
+    # Dots and colons next to the term can delimit prose. Keep them when
+    # they actually connect the term to another part of an identifier.
+    while left < start and text[left] in ".:":
+        left += 1
+    while right > end and text[right - 1] in ".:":
+        right -= 1
     token = text[left:right]
     if (left, right) == (start, end):
         return False
@@ -352,45 +357,39 @@ def ledger_candidates(
     With a `TermIndex`, matching is one automaton pass over the text instead
     of scanning every card × alias.
     """
-    candidates: list[TermCandidate] = []
-    if index is not None:
-        for start, end, _key in index.iter_matches(text):
-            candidates.append(
-                TermCandidate(
-                    text=text[start:end],
-                    start=start,
-                    end=end,
-                    pos="noun",
-                    source="ledger",
-                    confidence=1.0,
-                )
-            )
-        return candidates
+    if index is None:
+        index = TermIndex(terms)
+    boundaries = None
+    if len(text.casefold()) != len(text):
+        # The automaton reports offsets in folded text. A character such as
+        # ß occupies two positions there and one in the original draft.
+        boundaries = {0: 0}
+        offset = 0
+        for position, char in enumerate(text, 1):
+            offset += len(char.casefold())
+            boundaries[offset] = position
 
-    lower_text = text.casefold()
-    for card in terms:
-        names = [str(card.get("term", ""))]
-        aliases = card.get("aliases") or []
-        if isinstance(aliases, list):
-            names.extend(str(alias) for alias in aliases)
-        for name in names:
-            name = name.strip()
-            if not name:
+    candidates: list[TermCandidate] = []
+    for start, end, key in index.iter_matches(text):
+        if boundaries is not None:
+            if start not in boundaries or end not in boundaries:
                 continue
-            needle = name.casefold()
-            start = lower_text.find(needle)
-            while start >= 0:
-                candidates.append(
-                    TermCandidate(
-                        text=text[start : start + len(name)],
-                        start=start,
-                        end=start + len(name),
-                        pos="noun",
-                        source="ledger",
-                        confidence=1.0,
-                    )
-                )
-                start = lower_text.find(needle, start + 1)
+            start, end = boundaries[start], boundaries[end]
+        if key.isascii():
+            adjacent = text[start - 1 : start] if start else ""
+            adjacent += text[end : end + 1]
+            if any(char.isascii() and char.isalnum() for char in adjacent):
+                continue
+        candidates.append(
+            TermCandidate(
+                text=text[start:end],
+                start=start,
+                end=end,
+                pos="noun",
+                source="ledger",
+                confidence=1.0,
+            )
+        )
     return candidates
 
 
@@ -762,7 +761,9 @@ def annotate(
     domain: str | None = None,
     extractor: TermExtractor | None = None,
     index: TermIndex | None = None,
+    concept_cards: list[dict] | None = None,
     judge: JargonJudge | None = None,
+    defer_unseen: bool = False,
     record_reviews: bool = False,
     record_local_terms: bool = False,
     project: str | None = None,
@@ -786,6 +787,9 @@ def annotate(
     `record_local_terms=True` writes project/model terms to the local glossary,
     never to the reader ledger.
 
+    With `defer_unseen=True` and no judge, undefined candidates without
+    ledger evidence are returned in `undecided` for the caller to assess.
+
     `min_freq` is the jieba dictionary frequency above which an unmatched
     candidate is treated as a common word and dropped.
     """
@@ -795,7 +799,8 @@ def annotate(
         index = TermIndex(terms)
     else:
         terms = index.terms
-    concept_cards = load_concepts(concepts_path(store))
+    if concept_cards is None:
+        concept_cards = load_concepts(concepts_path(store))
     visible_terms = (
         terms
         if include_sensitive
@@ -824,7 +829,8 @@ def annotate(
         extractor, "_haoliang_seeded", False
     ):
         vocabulary: list[str] = []
-        for card in terms:
+        for card in visible_terms:
+            # Archived names may still be recognized as inactive in the draft.
             vocabulary.append(str(card.get("term", "")))
             aliases = card.get("aliases") or []
             if isinstance(aliases, list):
@@ -932,6 +938,13 @@ def annotate(
         defined, defined_later = (
             (False, False) if fragment else _definition_status(text, candidate.text)
         )
+        deferred = (
+            defer_unseen
+            and judge is None
+            and not defined
+            and status not in {"archived", "fragment"}
+            and not (matched and matched.get("evidence"))
+        )
         results.append(
             {
                 "text": candidate.text,
@@ -943,15 +956,15 @@ def annotate(
                 "status": status,
                 "term_id": term_id,
                 "familiarity": view["id"] if view else None,
-                "action": action,
+                "action": "undecided" if deferred else action,
                 "defined": defined,
                 "defined_later": defined_later,
                 "fragment": fragment,
-                "needs_explanation": status in {"unknown", "not_in_ledger"},
+                "needs_explanation": not deferred and status in {"unknown", "not_in_ledger"},
                 "concepts": (
                     [
                         {"id": item["id"], "label": item["label"]}
-                        for item in concepts_for_term(concept_cards, term_id)
+                        for item in concepts_for_term(concept_cards, term_id, term_index=index)
                     ]
                     if term_id
                     else []
@@ -997,62 +1010,39 @@ def annotate(
                 reader_profile=cfg.jargon.reader_profile,
                 domain_profile=domain_profile,
             )
-            decision_map = {item.term.casefold(): item for item in decisions}
+        except Exception as exc:  # noqa: BLE001 - provider failures preserve local annotations
+            judge_meta["error"] = str(exc)
+            decisions = []
+        else:
             judge_meta["usage"] = getattr(judge, "last_usage", {})
-            judge_meta["decisions"] = [
-                {
-                    "term": item.term,
-                    "action": item.action,
-                    "confidence": item.confidence,
-                    "sense": item.sense,
-                    "scope": item.scope,
-                    "gap": item.gap,
-                    "definition": item.definition,
-                    "reason": item.reason,
-                }
-                for item in decisions
-            ]
-            reviews_to_write = []
-            for item in pending:
-                decision = decision_map.get(item["text"].casefold())
-                if decision is None:
-                    item["needs_explanation"] = True
-                    item["action"] = "define"
-                    continue
+        decision_map = {item.term.casefold(): item for item in decisions}
+        judge_meta["decisions"] = [
+            {
+                "term": item.term,
+                "action": item.action,
+                "confidence": item.confidence,
+                "sense": item.sense,
+                "scope": item.scope,
+                "gap": item.gap,
+                "definition": item.definition,
+                "reason": item.reason,
+            }
+            for item in decisions
+        ]
+        reviews_to_write = []
+        for item in pending:
+            decision = decision_map.get(item["text"].casefold())
+            if decision is None:
+                item["needs_explanation"] = True
+                item["action"] = "define"
+                continue
 
-                item["judge"] = decision.action
-                item["judge_confidence"] = decision.confidence
-                item["judge_reason"] = decision.reason
-                item["judge_scope"] = decision.scope
+            item["judge"] = decision.action
+            item["judge_confidence"] = decision.confidence
+            item["judge_reason"] = decision.reason
+            item["judge_scope"] = decision.scope
 
-                if decision.scope in {"project", "model"}:
-                    if decision.action == "define":
-                        item["needs_explanation"] = True
-                        item["action"] = "define"
-                    elif decision.action == "skip":
-                        item["needs_explanation"] = False
-                        item["action"] = "none"
-                    else:
-                        item["action"] = "review"
-                        item["needs_explanation"] = cfg.jargon.review_as == "define"
-                    local_terms.append(
-                        {
-                            "term": decision.term,
-                            "scope": decision.scope,
-                            "project": project or domain or "general",
-                            "action": decision.action,
-                            "confidence": decision.confidence,
-                            "definition": decision.definition,
-                            "reason": decision.reason,
-                        }
-                    )
-                    continue
-
-                if decision.scope == "common":
-                    item["needs_explanation"] = False
-                    item["action"] = "none"
-                    continue
-
+            if decision.scope in {"project", "model"}:
                 if decision.action == "define":
                     item["needs_explanation"] = True
                     item["action"] = "define"
@@ -1062,43 +1052,70 @@ def annotate(
                 else:
                     item["action"] = "review"
                     item["needs_explanation"] = cfg.jargon.review_as == "define"
-                    if record_reviews and not item["defined"]:
-                        reviews_to_write.append((item["text"], decision))
-            if reviews_to_write:
-                written = []
-                review_domain = domain or "general"
-                # The provider call has already finished. Re-resolve each
-                # candidate against the latest committed cards under the lock.
-                with edit_terms(store) as latest_terms:
-                    for term, decision in reviews_to_write:
-                        card = find_by_name_exact(latest_terms, term, review_domain)
-                        if card is None:
-                            card = new_term(
-                                next_id(latest_terms), term, review_domain, now=now, config=cfg
-                            )
-                            upsert(latest_terms, card)
-                        elif (
-                            card.get("status") == "archived"
-                            or card.get("sensitivity") == "sensitive"
-                            or card.get("evidence")
-                        ):
-                            continue
-                        before = len(card.get("pending_reviews", []))
-                        add_pending_review(
-                            card,
-                            source="jargon_judge",
-                            domain=review_domain,
-                            reason=decision.reason or "sense=?, gap=?",
-                            confidence=decision.confidence,
-                            time=now.isoformat() if now else None,
+                local_terms.append(
+                    {
+                        "term": decision.term,
+                        "scope": decision.scope,
+                        "project": project or domain or "general",
+                        "action": decision.action,
+                        "confidence": decision.confidence,
+                        "definition": decision.definition,
+                        "reason": decision.reason,
+                    }
+                )
+                continue
+
+            if decision.scope == "common":
+                item["needs_explanation"] = False
+                item["action"] = "none"
+                continue
+
+            if decision.action == "define":
+                item["needs_explanation"] = True
+                item["action"] = "define"
+            elif decision.action == "skip":
+                item["needs_explanation"] = False
+                item["action"] = "none"
+            else:
+                item["action"] = "review"
+                item["needs_explanation"] = cfg.jargon.review_as == "define"
+                if record_reviews and not item["defined"]:
+                    reviews_to_write.append((item["text"], decision))
+        if reviews_to_write:
+            written = []
+            review_domain = domain or "general"
+            # The provider call has already finished. Re-resolve each
+            # candidate against the latest committed cards under the lock.
+            with edit_terms(store) as latest_terms:
+                for term, decision in reviews_to_write:
+                    card = find_by_name_exact(latest_terms, term, review_domain)
+                    if card is None:
+                        card = new_term(
+                            next_id(latest_terms), term, review_domain, now=now, config=cfg
                         )
-                        if len(card["pending_reviews"]) > before:
-                            written.append(term)
-                review_terms_written = written
-            if record_local_terms and local_terms:
-                project_name = project or domain or "general"
-                path = glossary_path(project_name, glossary_root)
-                items = load_local_terms(path)
+                        upsert(latest_terms, card)
+                    elif (
+                        card.get("status") == "archived"
+                        or card.get("sensitivity") == "sensitive"
+                        or card.get("evidence")
+                    ):
+                        continue
+                    before = len(card.get("pending_reviews", []))
+                    add_pending_review(
+                        card,
+                        source="jargon_judge",
+                        domain=review_domain,
+                        reason=decision.reason or "sense=?, gap=?",
+                        confidence=decision.confidence,
+                        time=now.isoformat() if now else None,
+                    )
+                    if len(card["pending_reviews"]) > before:
+                        written.append(term)
+            review_terms_written = written
+        if record_local_terms and local_terms:
+            project_name = project or domain or "general"
+            path = glossary_path(project_name, glossary_root)
+            with edit_local_terms(path) as items:
                 for local in local_terms:
                     item = new_local_term(
                         next_local_id(items),
@@ -1111,12 +1128,12 @@ def annotate(
                         source="jargon_judge",
                         now=now,
                     )
-                    upsert_local_term(items, item)
+                    try:
+                        upsert_local_term(items, item, allow_sensitive=include_sensitive)
+                    except PermissionError:
+                        # A hidden entry stays outside automatic glossary updates.
+                        continue
                     local_written += 1
-                save_local_terms(path, items)
-        except Exception as exc:  # noqa: BLE001 - provider failure should not break annotate
-            judge_meta["error"] = str(exc)
-            local_written = 0
         judge_meta["reviews_written"] = len(review_terms_written)
         judge_meta["review_terms_written"] = review_terms_written
         judge_meta["local_terms_written"] = local_written
@@ -1133,7 +1150,19 @@ def annotate(
         key=lambda item: (0 if item["status"] == "unknown" else 1, item["start"])
     )
     undefined = [item["text"] for item in undefined_items]
-    known = [item["text"] for item in results if item["status"] == "known"]
+    undecided = [
+        {
+            "term": item["text"],
+            "sentence": sentence_for(text, item["start"], item["end"]),
+            "defined_later": item["defined_later"],
+        }
+        for item in results
+        if item["action"] == "undecided"
+    ]
+    known = [
+        item["text"] for item in results
+        if item["status"] == "known" and item["action"] != "undecided"
+    ]
     review_items = [
         {
             "term": item["text"],
@@ -1150,6 +1179,8 @@ def annotate(
     advice_parts: list[str] = []
     if undefined:
         advice_parts.append("先定义：" + "、".join(undefined))
+    if undecided:
+        advice_parts.append("结合本次问题判断待选词是否需要解释")
     if known:
         advice_parts.append("可以直接用：" + "、".join(known))
     advice = "；".join(advice_parts) if advice_parts else "没有需要处理的词。"
@@ -1158,6 +1189,7 @@ def annotate(
         "text": text,
         "candidates": results,
         "undefined": undefined,
+        "undecided": undecided,
         "review": review_items,
         "leaks": find_leaks(text),
         "local_terms": local_terms,

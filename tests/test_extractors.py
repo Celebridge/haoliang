@@ -53,3 +53,12 @@ def test_jieba_drops_verbs_and_punctuation():
 
     assert "看看" not in terms
     assert "。" not in terms
+
+
+def test_jieba_keeps_custom_words_local_to_one_extractor():
+    word = "石墨玄鲸协议"
+    custom = JiebaExtractor(user_words=[word])
+    other = JiebaExtractor()
+
+    assert custom.frequency(word)
+    assert other.frequency(word) is None

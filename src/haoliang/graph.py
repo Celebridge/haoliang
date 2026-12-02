@@ -27,11 +27,12 @@
 from __future__ import annotations
 
 import itertools
-import json
 from collections import defaultdict, deque
 from pathlib import Path
 
 import numpy as np
+
+from .jsonl_store import read_jsonl, replace_jsonl
 
 EDGE_TYPE_WEIGHTS: dict[str, float] = {
     "next": 1.0,
@@ -91,17 +92,19 @@ def semantic_candidates(
     if not embeddings.size or len(embeddings) != len(cards):
         return {cid: [] for cid in ids}
 
-    sim = embeddings @ embeddings.T
-    np.fill_diagonal(sim, -1.0)
-
     out: dict[str, list[tuple[str, float]]] = {}
-    for i, card in enumerate(cards):
-        picked: list[tuple[str, float]] = []
-        for j in np.argsort(sim[i])[::-1][:top_k]:
-            score = float(sim[i, j])
-            if score >= min_sim:
-                picked.append((ids[int(j)], score))
-        out[card["id"]] = picked
+    # Bound the intermediate similarity matrix even for large stores.
+    block_size = max(1, 262144 // len(cards))
+    for start in range(0, len(cards), block_size):
+        block = embeddings[start:start + block_size] @ embeddings.T
+        for offset, scores in enumerate(block):
+            i = start + offset
+            scores[i] = -np.inf
+            out[ids[i]] = [
+                (ids[j], float(scores[j]))
+                for j in np.argsort(scores)[::-1][:max(0, top_k)]
+                if j != i and scores[j] >= min_sim
+            ]
     return out
 
 
@@ -134,7 +137,7 @@ def build_edges(
         """加一条边；同一对节点同一种边只保留权重最高的。"""
         if a == b or a not in idx or b not in idx:
             return
-        key = _edge_key(a, b, kind)
+        key = (a, b, kind) if directed else _edge_key(a, b, kind)
         weight = normalize_edge_weight(kind, weight)
         if key in edges and weight <= edges[key]["weight"]:
             return
@@ -220,43 +223,35 @@ def write_edges(edges: list[dict], out_dir: str | Path) -> None:
     """把边写成 JSONL。"""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    with (out_dir / "edges.jsonl").open("w", encoding="utf-8") as f:
-        for edge in edges:
-            f.write(json.dumps(edge, ensure_ascii=False) + "\n")
+    replace_jsonl(out_dir / "edges.jsonl", edges)
 
 
 def load_edges(store_dir: str | Path) -> list[dict]:
-    """读取 edges.jsonl；文件不存在时返回空列表。"""
-    path = Path(store_dir) / "edges.jsonl"
-    if not path.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line
-    ]
+    return read_jsonl(Path(store_dir) / "edges.jsonl")
+
+
+def _weighted_arcs(edges: list[dict], ids: list[str]):
+    """The undirected PPR projection keeps the strongest relation between each pair."""
+    idx = {cid: i for i, cid in enumerate(ids)}
+    weights = {}
+    for edge in edges:
+        a, b = idx.get(edge.get("src")), idx.get(edge.get("dst"))
+        if a is None or b is None:
+            continue
+        weight = float(edge.get("weight", 0.0))
+        if weight > weights.get((a, b), 0.0):
+            weights[a, b] = weights[b, a] = weight
+    src = np.fromiter((a for a, _ in weights), dtype=np.intp)
+    dst = np.fromiter((b for _, b in weights), dtype=np.intp)
+    return src, dst, np.fromiter(weights.values(), dtype=np.float32)
 
 
 def adjacency(edges: list[dict], ids: list[str]) -> np.ndarray:
-    """把边列表转成 n×n 的邻接矩阵（无向图，权重取最大值）。
-
-    矩阵元素 mat[i][j] 就是节点 i 到 j 的边权；没有边就是 0。
-    """
-    idx = {cid: i for i, cid in enumerate(ids)}
-    n = len(ids)
-    mat = np.zeros((n, n), dtype=np.float32)
-
-    for edge in edges:
-        a, b = edge.get("src"), edge.get("dst")
-        if a not in idx or b not in idx:
-            continue
-        i, j = idx[a], idx[b]
-        w = float(edge.get("weight", 0.0))
-        # 同一对节点可能有多条不同类型的边，取最强的那条
-        mat[i, j] = max(mat[i, j], w)
-        mat[j, i] = max(mat[j, i], w)
-
-    return mat
+    """Materialize the undirected adjacency matrix for callers requesting it."""
+    matrix = np.zeros((len(ids), len(ids)), dtype=np.float32)
+    src, dst, weights = _weighted_arcs(edges, ids)
+    matrix[src, dst] = weights
+    return matrix
 
 
 def personalized_pagerank(
@@ -283,13 +278,9 @@ def personalized_pagerank(
     if n == 0:
         return np.zeros(0, dtype=np.float32)
 
-    mat = adjacency(edges, ids)
-
-    # 每一行除以该行的权重和，得到转移概率。
-    # 孤立节点（行和为 0）用 1.0 兜底，避免 0/0。
-    row = mat.sum(axis=1, keepdims=True)
-    row[row == 0] = 1.0
-    transition = mat / row
+    src, dst, weights = _weighted_arcs(edges, ids)
+    row_sums = np.bincount(src, weights=weights, minlength=n)
+    probabilities = weights / row_sums[src]
 
     # 构造种子向量 s
     s = np.zeros(n, dtype=np.float32)
@@ -306,7 +297,8 @@ def personalized_pagerank(
     # 幂迭代
     r = s.copy()
     for _ in range(iterations):
-        r = alpha * (transition.T @ r) + (1.0 - alpha) * s
+        incoming = np.bincount(dst, weights=r[src] * probabilities, minlength=n)
+        r = alpha * incoming + (1.0 - alpha) * s
 
     # 迭代后归一化，方便上层当分数用
     total = float(r.sum())
@@ -340,7 +332,7 @@ def shortest_path(
 
     while q:
         node, path = q.popleft()
-        if len(path) > max_depth + 1:
+        if len(path) - 1 >= max_depth:
             continue
         for nxt in adj[node]:
             if nxt == target:

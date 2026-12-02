@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
-from typing import Any
 
 from .annotate import CJK_RE, first_prose_occurrence, term_is_defined
-from .llm import ChatModel, LLMSettings, OpenAICompatibleClient, strip_code_fence
+from .llm import ChatModel, LLMSettings, OpenAICompatibleClient, parse_json_object
 from .reader_config import RevisionRules
 from .revision import Edit, RevisionRequest, RevisionResult, apply_edits
 
@@ -34,21 +32,6 @@ def build_editor_prompt(draft: str, undefined: list[str]) -> str:
 {terms}
 
 请按系统规则返回 JSON。"""
-
-
-def _load_json(raw: str) -> dict[str, Any] | None:
-    text = strip_code_fence(raw)
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            return None
-    return data if isinstance(data, dict) else None
 
 
 def _definition_edits(
@@ -132,7 +115,7 @@ class LLMReviser:
         )
         self.last_usage = dict(reply.usage)
 
-        data = _load_json(reply.text)
+        data = parse_json_object(reply.text)
         if data is None:
             return RevisionResult(
                 text=request.draft,

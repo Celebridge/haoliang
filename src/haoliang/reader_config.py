@@ -13,6 +13,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .llm import DEEPSEEK_API_KEY_ENV, DEEPSEEK_API_URL, DEEPSEEK_DEFAULT_MODEL
+
 # Editable installs read the checkout file; wheels carry the same config.
 _BUNDLED_CONFIG_PATH = Path(__file__).with_name("_default_reader.json")
 DEFAULT_CONFIG_PATH = (
@@ -82,9 +84,9 @@ class RevisionRules:
     max_revisions_per_turn: int = 1
     max_growth_chars: int = 240
     min_similarity: float = 0.6  # Legacy config field; definition insertion does not use it.
-    model: str = "deepseek-chat"
-    base_url: str = "https://api.deepseek.com"
-    api_key_env: str = "DEEPSEEK_API_KEY"
+    model: str = DEEPSEEK_DEFAULT_MODEL
+    base_url: str = DEEPSEEK_API_URL
+    api_key_env: str = DEEPSEEK_API_KEY_ENV
     temperature: float = 0.1
     max_tokens: int = 1600
 
@@ -94,9 +96,9 @@ class JargonRules:
     """`not_in_ledger` 术语判断的模型配置和预算。"""
 
     enabled: bool = False
-    model: str = "deepseek-chat"
-    base_url: str = "https://api.deepseek.com"
-    api_key_env: str = "DEEPSEEK_API_KEY"
+    model: str = DEEPSEEK_DEFAULT_MODEL
+    base_url: str = DEEPSEEK_API_URL
+    api_key_env: str = DEEPSEEK_API_KEY_ENV
     temperature: float = 0.0
     max_tokens: int = 2400
     max_candidates: int = 50
@@ -197,9 +199,9 @@ def load_config(path: str | Path | None = None) -> ReaderConfig:
         ),
         max_growth_chars=int(revision_data.get("max_growth_chars", 240)),
         min_similarity=float(revision_data.get("min_similarity", 0.6)),
-        model=str(revision_data.get("model", "deepseek-chat")),
-        base_url=str(revision_data.get("base_url", "https://api.deepseek.com")),
-        api_key_env=str(revision_data.get("api_key_env", "DEEPSEEK_API_KEY")),
+        model=str(revision_data.get("model", DEEPSEEK_DEFAULT_MODEL)),
+        base_url=str(revision_data.get("base_url", DEEPSEEK_API_URL)),
+        api_key_env=str(revision_data.get("api_key_env", DEEPSEEK_API_KEY_ENV)),
         temperature=float(revision_data.get("temperature", 0.1)),
         max_tokens=int(revision_data.get("max_tokens", 1600)),
     )
@@ -210,9 +212,9 @@ def load_config(path: str | Path | None = None) -> ReaderConfig:
         raise ValueError("jargon.review_as must be 'skip' or 'define'")
     jargon = JargonRules(
         enabled=bool(jargon_data.get("enabled", False)),
-        model=str(jargon_data.get("model", "deepseek-chat")),
-        base_url=str(jargon_data.get("base_url", "https://api.deepseek.com")),
-        api_key_env=str(jargon_data.get("api_key_env", "DEEPSEEK_API_KEY")),
+        model=str(jargon_data.get("model", DEEPSEEK_DEFAULT_MODEL)),
+        base_url=str(jargon_data.get("base_url", DEEPSEEK_API_URL)),
+        api_key_env=str(jargon_data.get("api_key_env", DEEPSEEK_API_KEY_ENV)),
         temperature=float(jargon_data.get("temperature", 0.0)),
         max_tokens=int(jargon_data.get("max_tokens", 2400)),
         max_candidates=int(jargon_data.get("max_candidates", 50)),

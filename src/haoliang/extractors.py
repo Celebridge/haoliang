@@ -13,8 +13,11 @@ Add HanLP / spaCy / LLM by implementing the same protocol:
 from __future__ import annotations
 
 import warnings
+from collections import ChainMap
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cache
+from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 CANDIDATE_POS = {"noun", "proper_noun", "unknown"}
@@ -60,8 +63,27 @@ def normalize_pos(flag: str) -> str:
     return "other"
 
 
+@cache
+def _base_pos_tokenizer():
+    try:
+        with warnings.catch_warnings():
+            # jieba 0.42 uses invalid escape sequences; Python 3.12+ warns.
+            warnings.simplefilter("ignore", SyntaxWarning)
+            import jieba
+            import jieba.posseg as pseg
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise RuntimeError("jieba is not installed; run `uv pip install jieba`") from exc
+
+    tokenizer = jieba.Tokenizer()
+    tokenizer.initialize()
+    tagged = pseg.POSTokenizer(tokenizer)
+    tokenizer.FREQ = MappingProxyType(tokenizer.FREQ)
+    tagged.word_tag_tab = MappingProxyType(tagged.word_tag_tab)
+    return tagged
+
+
 class JiebaExtractor:
-    """jieba adapter: Chinese segmentation + POS tagging.
+    """jieba adapter with an independent vocabulary for each ledger.
 
     Only nouns, proper nouns, and unknown/English tokens are returned.
     Verbs, adjectives, pronouns, particles, and punctuation are dropped.
@@ -70,19 +92,24 @@ class JiebaExtractor:
     name = "jieba"
 
     def __init__(self, user_words: Iterable[str] | None = None) -> None:
-        try:
-            with warnings.catch_warnings():
-                # jieba 0.42 uses invalid escape sequences; Python 3.12+ warns.
-                warnings.simplefilter("ignore", SyntaxWarning)
-                import jieba
-                import jieba.posseg as pseg
-        except ImportError as exc:  # pragma: no cover - depends on environment
-            raise RuntimeError(
-                "jieba is not installed; run `uv pip install jieba`"
-            ) from exc
-        self._jieba = jieba
-        self._pseg = pseg
+        self._pseg = None
         self.add_words(user_words or [])
+
+    def _pos_tokenizer(self):
+        if self._pseg is None:
+            # jieba writes custom frequencies and tags into these two maps.
+            # Share the stock maps and keep those writes in a local overlay.
+            base = _base_pos_tokenizer()
+            tokenizer = type(base.tokenizer)()
+            tokenizer.FREQ = ChainMap({}, base.tokenizer.FREQ)
+            tokenizer.total = base.tokenizer.total
+            tokenizer.initialized = True
+            # POSTokenizer.__init__ would reread the complete POS dictionary.
+            tagged = object.__new__(type(base))
+            tagged.tokenizer = tokenizer
+            tagged.word_tag_tab = ChainMap({}, base.word_tag_tab)
+            self._pseg = tagged
+        return self._pseg
 
     def add_words(self, words: Iterable[str]) -> None:
         """Seed jieba's dictionary with known terms/aliases.
@@ -94,11 +121,11 @@ class JiebaExtractor:
             token = str(word).strip()
             if not token:
                 continue
-            self._jieba.add_word(token, tag="n")
+            self._pos_tokenizer().tokenizer.add_word(token, tag="n")
 
     def frequency(self, word: str) -> int | None:
         """jieba 词典里的词频；不在词典里返回 None。"""
-        return self._jieba.get_FREQ(word)
+        return self._pos_tokenizer().tokenizer.FREQ.get(word)
 
     def is_common(self, word: str, threshold: int = 1000) -> bool:
         """高频词当作通用词，默认阈值 1000。"""
@@ -117,7 +144,7 @@ class JiebaExtractor:
             return False
         if prefix == "最左":
             return True
-        tokens = list(self._pseg.cut(prefix))
+        tokens = list(self._pos_tokenizer().cut(prefix))
         if len(tokens) != 1:
             return False
         flag = tokens[0].flag
@@ -129,7 +156,7 @@ class JiebaExtractor:
 
         candidates: list[TermCandidate] = []
         cursor = 0
-        for word, flag in self._pseg.cut(text):
+        for word, flag in self._pos_tokenizer().cut(text):
             token = word.strip()
             start = text.find(word, cursor)
             if start < 0:

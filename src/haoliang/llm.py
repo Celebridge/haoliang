@@ -10,18 +10,24 @@ Tests do not need the `openai` package: they inject a fake object with a
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+DEEPSEEK_API_URL = "https://api.deepseek.com"
+DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
+DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
 
 
 @dataclass(frozen=True)
 class LLMSettings:
     """Connection and default generation settings for one model."""
 
-    model: str = "deepseek-chat"
-    base_url: str = "https://api.deepseek.com"
-    api_key_env: str = "DEEPSEEK_API_KEY"
+    model: str = DEEPSEEK_DEFAULT_MODEL
+    base_url: str = DEEPSEEK_API_URL
+    api_key_env: str = DEEPSEEK_API_KEY_ENV
     temperature: float = 0.1
     max_tokens: int = 1600
     timeout: float = 90.0
@@ -59,6 +65,22 @@ def strip_code_fence(text: str) -> str:
     return content
 
 
+def parse_json_object(raw: str) -> dict | None:
+    """Read a JSON object, including a fenced object or one surrounded by prose."""
+    text = strip_code_fence(raw)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            data = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+    return data if isinstance(data, dict) else None
+
+
 class OpenAICompatibleClient:
     """Thin wrapper around the OpenAI SDK.
 
@@ -91,8 +113,9 @@ class OpenAICompatibleClient:
         max_tokens: int | None = None,
         response_format: dict[str, str] | None = None,
     ) -> ChatResult:
+        model = self.settings.model
         kwargs: dict = {
-            "model": self.settings.model,
+            "model": model,
             "temperature": (
                 self.settings.temperature if temperature is None else temperature
             ),
@@ -103,6 +126,17 @@ class OpenAICompatibleClient:
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if urlsplit(self.settings.base_url).hostname == "api.deepseek.com" and model in (
+            DEEPSEEK_DEFAULT_MODEL,
+            "deepseek-chat",
+            "deepseek-reasoner",
+        ):
+            # DeepSeek retired the two aliases. Preserve their thinking modes
+            # and keep the default low-latency when switching to Flash.
+            kwargs["model"] = DEEPSEEK_DEFAULT_MODEL
+            kwargs["extra_body"] = {
+                "thinking": {"type": "enabled" if model == "deepseek-reasoner" else "disabled"}
+            }
 
         response = self.client.chat.completions.create(**kwargs)
         text = response.choices[0].message.content or ""

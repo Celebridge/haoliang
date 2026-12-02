@@ -15,7 +15,9 @@ from haoliang.concepts import (
     walk_concept,
 )
 from haoliang.reader_config import load_config
-from haoliang.terms import new_term, record_evidence
+from haoliang.reader_tools import ReaderService
+from haoliang.term_store import edit_terms
+from haoliang.terms import merge_terms, new_term, record_evidence
 
 
 def _concept() -> dict:
@@ -61,6 +63,30 @@ def test_concepts_for_term():
 
     assert concepts_for_term([concept], "t_0002") == [concept]
     assert concepts_for_term([concept], "t_9999") == []
+
+
+def test_reader_keeps_concept_members_across_merge_chain(tmp_path):
+    concept = _concept()
+    path = tmp_path / "concepts.jsonl"
+    save_concepts(path, [concept])
+    with edit_terms(tmp_path) as terms:
+        terms.extend([
+            new_term("t_0001", "垃圾回收旧名称", "jvm"),
+            new_term("t_0002", "垃圾回收备选名称", "jvm"),
+            new_term("t_0003", "垃圾回收", "jvm"),
+        ])
+        merge_terms(terms, "t_0001", "t_0002")
+        merge_terms(terms, "t_0002", "t_0003")
+
+    reader = ReaderService(tmp_path)
+    brief = reader.brief("垃圾回收", domain="jvm")
+    [match] = brief["unknown"]
+    assert match["id"] == "t_0003"
+    assert match["concepts"] == [{"id": concept["id"], "label": concept["label"]}]
+    annotation = reader.annotate("这里会触发垃圾回收。", domain="jvm")
+    [match] = [item for item in annotation["candidates"] if item["term_id"] == "t_0003"]
+    assert match["concepts"] == [{"id": concept["id"], "label": concept["label"]}]
+    assert load_concepts(path) == [concept]
 
 
 def test_walk_concept_follows_prerequisites():

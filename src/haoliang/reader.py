@@ -85,6 +85,23 @@ def _best_match(
     return best_score, best_name
 
 
+def _rank_evidence(_query: str, evidence: list[dict]) -> list[dict]:
+    """Order one matched card's evidence for the query, currently in ledger order."""
+    return evidence
+
+
+def _brief_evidence(card: dict, query: str) -> list[dict]:
+    evidence = [
+        {
+            field: event[field]
+            for field in ("kind", "weight", "time", "quote", "source", "context")
+            if field in event
+        }
+        for event in card.get("evidence", [])
+    ]
+    return _rank_evidence(query, evidence)
+
+
 def _catalog(cards: list[dict], config: ReaderConfig, now: datetime | None) -> list[dict]:
     """没有匹配时返回的目录：每个领域有多少词、多少未知、几个例子。"""
     by_domain: dict[str, dict] = {}
@@ -188,15 +205,15 @@ def domain_snapshot(
             buckets["unknown"].append(item)
 
     counts = {key: len(items) for key, items in buckets.items()}
+    for items in buckets.values():
+        items.sort(key=lambda item: (item["knowledge"], item["term"]))
+        del items[max_terms:]
     advice = _advice(
         buckets["known"],
         buckets["uncertain"],
         buckets["unknown"],
         has_candidates=bool(cards),
     )
-    for items in buckets.values():
-        items.sort(key=lambda item: (item["knowledge"], item["term"]))
-        del items[max_terms:]
 
     profile = derive_domain_profiles(
         cards,
@@ -233,6 +250,7 @@ def reader_slice(
     now: datetime | None = None,
     config: ReaderConfig | None = None,
     index: TermIndex | None = None,
+    concept_cards: list[dict] | None = None,
 ) -> dict:
     """生成一次读者切片。
 
@@ -252,6 +270,7 @@ def reader_slice(
     if max_terms < 0:
         raise ValueError("max_terms must be >= 0")
 
+    scoped_domain = None if domain_mode == "global" else domain
     cfg = config or load_config()
     if index is None:
         all_cards = load_terms(store)
@@ -261,24 +280,25 @@ def reader_slice(
         for card in index.active_terms
         if include_sensitive or card.get("sensitivity") != "sensitive"
     ]
-    concept_cards = load_concepts(concepts_path(store))
+    if concept_cards is None:
+        concept_cards = load_concepts(concepts_path(store))
     domain_profile = None
-    if domain:
+    if scoped_domain:
         profiles = derive_domain_profiles(
             all_cards,
             config=cfg,
             now=now,
-            domain=domain,
+            domain=scoped_domain,
             include_sensitive=include_sensitive,
         )
         domain_profile = profiles[0] if profiles else None
 
-    if domain and domain_mode == "hard":
-        cards = index.by_domain.get(domain, [])
-    elif domain:
+    if scoped_domain and domain_mode == "hard":
+        cards = index.by_domain.get(scoped_domain, [])
+    elif scoped_domain:
         cards = index.candidate_cards(
             query,
-            domain=domain,
+            domain=scoped_domain,
             include_domain=include_domain_fallback,
         )
     else:
@@ -288,13 +308,13 @@ def reader_slice(
             card for card in cards if card.get("sensitivity") != "sensitive"
         ]
 
-    soft_domain = domain if domain_mode == "soft" else None
+    soft_domain = scoped_domain if domain_mode == "soft" else None
     scored: list[tuple[float, float, dict, dict, str, bool, list[str], float]] = []
     for card in cards:
         view = familiarity(card, now=now, config=cfg)
         score, matched_by = _best_match(query, card, index, soft_domain, include_sensitive)
         domains = card_domains(card)
-        domain_match = bool(domain) and domain_mode != "global" and domain in domains
+        domain_match = bool(scoped_domain) and scoped_domain in domains
         # Levels are data, not ids: a configured level that maps to `define` or
         # `define_brief` is a level that needs explanation.
         needs_explanation = view["explain"] in {"define", "define_brief"}
@@ -302,8 +322,6 @@ def reader_slice(
         # 没有词面匹配时，只在「有 domain 且该卡属于这个 domain」时补需要解释的词。
         if score == 0 and not (
             include_domain_fallback
-            and domain
-            and domain_mode != "global"
             and domain_match
             and needs_explanation
             and (
@@ -354,12 +372,13 @@ def reader_slice(
             "provisional": card.get("status") != "canon",
             "stale": view["retention"] < cfg.decay.retention_threshold,
             "evidence_count": len(card.get("evidence", [])),
+            "evidence": _brief_evidence(card, query) if lexical_score > 0 else [],
             "matched_by": matched_by,
             "match": "query" if lexical_score > 0 else "domain",
             "domain_match": domain_match,
             "concepts": [
                 {"id": item["id"], "label": item["label"]}
-                for item in concepts_for_term(concept_cards, card["id"])
+                for item in concepts_for_term(concept_cards, card["id"], term_index=index)
             ],
         }
         ranked.append(item)
@@ -387,8 +406,8 @@ def reader_slice(
             "unknown": len(unknown),
             "candidate_terms": len(cards) if include_domain_fallback else len(scored),
             "domain_terms": (
-                sum(1 for card in all_cards if domain in card_domains(card))
-                if domain
+                sum(1 for card in all_cards if scoped_domain in card_domains(card))
+                if scoped_domain
                 else len(all_cards)
             ),
         },
